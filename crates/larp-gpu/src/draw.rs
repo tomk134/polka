@@ -14627,7 +14627,6 @@ mod promoted_stage_cache_tests {
             }
             let hc = sent.at(compute, 4);
             hc.kind = Arg::Constants as u8;
-            hc.set_words(&[1, 2, 3, 4]);
         }
 
         // Same epoch preserves every cached binding on both bind points.

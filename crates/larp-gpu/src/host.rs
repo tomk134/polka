@@ -3035,6 +3035,35 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// [`MOST_PENDING_CLOSES`], or what `LARP_OPEN_LISTS` says (1 to 512): with
+/// more title lists open, more of the barriers behind them go into them
+/// instead of a list of their own, and the submitter closes more lists.
+fn most_pending_closes() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("LARP_OPEN_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(MOST_PENDING_CLOSES, |n| n.clamp(1, 512));
+        tracing::info!(most, "title lists kept open for the barriers behind them (LARP_OPEN_LISTS)");
+        most
+    })
+}
+
+/// Since the last report (`LARP_CARD_TIMES`): title lists kept open, those
+/// closed at once because the most were open, layer work put at the end of
+/// an open title list, and layer work that became a list of its own.
+static FOLDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn report_folds(frames: f64) {
+    let [open, full, into, own] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "lists and the layer's work between them (LARP_CARD_TIMES), per frame over {frames:.0} frames: {open:.1} title \
+         lists kept open, {full:.1} closed at once (the most were open), layer work {into:.1} times at the end of an \
+         open title list, {own:.1} times a list of its own"
+    );
+}
+
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
     *DEFER.get_or_init(|| {
@@ -8488,9 +8517,11 @@ impl Host {
             // One mark for the entire appended sequence.
             crate::cardzones::own(title, name);
             Self::record_prelude(&title.list, prelude, Some(&title.list7));
+            FOLDS[2].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         self.open_prelude(queue, prelude).close(number, lists);
+        FOLDS[3].fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -12799,11 +12830,15 @@ impl HostList {
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
             && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most_pending_closes()).then_some(n + 1))
                 .is_ok()
         {
+            FOLDS[0].fetch_add(1, Ordering::Relaxed);
             self.pending_close.store(true, Ordering::Release);
         } else {
+            if can_park {
+                FOLDS[1].fetch_add(1, Ordering::Relaxed);
+            }
             self.close_native();
         }
     }

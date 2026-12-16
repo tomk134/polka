@@ -493,6 +493,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let before = Instant::now();
                 let mut shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
+                // `LARP_SHADER_SAVE=<dir>` here too: the container (`.cdxil`) and its translation
+                // (`.dxil`) by the program's hash, as a run saves them.
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE")
+                    && let Ok(s) = &shader
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let hex = hash.to_hex();
+                    let stem = format!("{}.{:?}", &hex[..16], s.stage).to_lowercase();
+                    for (ext, data) in [("cdxil", &bytes[..]), ("dxil", &s.dxil[..])] {
+                        if let Err(error) = std::fs::write(dir.join(format!("{stem}.{ext}")), data) {
+                            eprintln!("shader save: {stem}.{ext} not written: {error}");
+                        }
+                    }
+                }
                 let mut pipeline_time = Duration::ZERO;
                 let mut check = PipelineCheck::NotRequested;
                 if let Some(device) = &device {

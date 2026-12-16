@@ -950,6 +950,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    write_all(&all, frames);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -970,6 +971,7 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     crate::framewaits::report(frames);
+    crate::host::report_folds(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
@@ -978,6 +980,34 @@ pub(crate) fn report() {
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
+    }
+}
+
+/// `LARP_CARD_TIMES_FILE` (a path): every kind of a report, not only the
+/// heaviest forty, added to that file. A line each: seconds since the start
+/// of the first report, frames, ms a frame, stretches a frame, the longest
+/// stretch in ms, the name.
+fn write_all(all: &[(f64, f64, f64, String)], frames: f64) {
+    use std::io::Write;
+    static FILE: OnceLock<Option<(Mutex<std::fs::File>, std::time::Instant)>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
+        match std::fs::File::create(&path) {
+            Ok(file) => Some((Mutex::new(file), std::time::Instant::now())),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.to_string_lossy(), "card times: the file could not be made (LARP_CARD_TIMES_FILE)");
+                None
+            }
+        }
+    });
+    let Some((file, start)) = file else { return };
+    let at = start.elapsed().as_secs();
+    let mut text = String::with_capacity(all.len() * 96);
+    for (ms, n, longest, name) in all {
+        text.push_str(&format!("{at}\t{frames:.0}\t{ms:.4}\t{n:.2}\t{longest:.3}\t{name}\n"));
+    }
+    if let Err(e) = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes()) {
+        tracing::warn!(error = %e, "card times: a report could not be written (LARP_CARD_TIMES_FILE)");
     }
 }
 
