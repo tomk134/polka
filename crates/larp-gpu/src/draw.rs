@@ -4065,10 +4065,10 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
             return Ok(Some(gpu));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-        // The CPU copy may be stale while the GPU owns this range.
-        return Err(UploadUnavailable);
     }
-    let (gpu, to) = list.scratch(len).ok_or(UploadUnavailable)?;
+    let Some((gpu, to)) = list.scratch(len) else {
+        return Ok(None);
+    };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
     Ok(Some(gpu))
 }
@@ -4116,37 +4116,17 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Unset views read zeros. A failed allocation or an invalid GPU address
-/// must stop the command before it can reuse a previous root argument.
-#[inline]
-fn read_address(kind: Arg, gpu: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
-    let gpu = gpu.or_else(zeros)?;
-    (gpu != 0 && (kind == Arg::Srv || (kind == Arg::Cbv && gpu % 256 == 0))).then_some(gpu)
-}
-
-#[inline]
-fn root_read_at(
-    sent: &mut Sent,
-    list: &HostList,
-    gpu: Option<u64>,
-    param: u32,
-    compute: bool,
-    kind: Arg,
-) -> bool {
-    let Some(gpu) = read_address(kind, gpu, crate::shadow::zeros) else {
+/// Binds host address `gpu` as the root SRV at `param`, or with none the
+/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
+/// if there is nothing to bind.
+fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
-    // SAFETY: the open list holds the view, or it reads from the process-wide
-    // 64 KiB zero buffer. Constant buffer addresses are 256-byte aligned.
-    unsafe { sent.set(list, compute, param, kind, gpu) };
+    // SAFETY: an open list; the address is in a buffer the list holds, or
+    // in the buffer of zeros, which lives as long as the process.
+    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
     true
-}
-
-/// Promoted CBVs and SRVs share this resource. Require the stricter
-/// CBV alignment so the same backing address is valid for either kind.
-#[inline]
-fn null_read_address() -> Result<u64, UploadUnavailable> {
-    read_address(Arg::Cbv, None, crate::shadow::zeros).ok_or(UploadUnavailable)
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -4247,17 +4227,42 @@ struct Sent {
     // A pixel stage's parameter can move when the vertex stage changes.
     blocks: [Vec<ConstantBlock>; 2],
     used: [u32; 2],
+    /// `(list_id, indirect_epoch, texture_writes)` when the cached root
+    /// arguments at each bind point were recorded. When any component changes
+    /// on the same root signature (a barrier, copy, clear, foreign pass,
+    /// texture write transition, or RTAS build/copy), cached `Arg::Table`,
+    /// `Arg::Srv`, and `Arg::Cbv` entries are cleared so D3D12 receives fresh
+    /// `Set*Root*` calls as required by `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
+    epoch: [(u64, u64, u64); 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
-    fn begin(&mut self, compute: bool) {
+    fn begin(&mut self, compute: bool, epoch: (u64, u64, u64)) {
         let point = usize::from(compute);
         self.used[point] = 0;
+        self.epoch[point] = epoch;
         for had in &mut self.had[point] {
             had.kind = 0;
             had.block = 0;
+        }
+    }
+
+    /// Invalidates cached descriptor tables and static-while-set root views
+    /// (`Arg::Table`, `Arg::Srv`, `Arg::Cbv`) at `compute` when the host
+    /// list's write/barrier epoch changed since the last bind. Root constants
+    /// and root UAVs (`DATA_VOLATILE`) remain valid across barriers.
+    #[inline]
+    fn sync_epoch(&mut self, compute: bool, epoch: (u64, u64, u64)) {
+        let slot = usize::from(compute);
+        if self.epoch[slot] != epoch {
+            self.epoch[slot] = epoch;
+            for h in &mut self.had[slot] {
+                if h.kind == Arg::Table as u8 || h.kind == Arg::Srv as u8 || h.kind == Arg::Cbv as u8 {
+                    h.kind = 0;
+                }
+            }
         }
     }
 
@@ -5675,6 +5680,18 @@ impl State {
         }
     }
 
+    /// Only a recorded zero address: a missing entry, a different type and
+    /// a valid buffer whose *contents* are zero are not the same thing.
+    fn null_mirror_weights(&self) -> bool {
+        use crate::pipeline::mirror::{WEIGHTS_ENTRY, WEIGHTS_TABLE};
+        let Some(&Root::Table(table)) = self.graphics.get(usize::from(WEIGHTS_TABLE)) else {
+            return false;
+        };
+        table != 0 && table.checked_add(u64::from(WEIGHTS_ENTRY) * 32)
+            .and_then(crate::descriptor::view)
+            .is_some_and(|v| matches!(v, View::Constant(0, _)))
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -5725,6 +5742,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
+        let sent_epoch = (list.id(), list.indirect_epoch(), list.texture_writes());
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -5735,7 +5753,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
+            self.sent.begin(compute, sent_epoch);
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -5745,10 +5763,18 @@ impl State {
             }
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
+        } else {
+            self.sent.sync_epoch(compute, sent_epoch);
         }
+        // A mirror pass can alternate between live and null weights while
+        // keeping the same title pipeline. Check before the PSO equality test.
+        let current = p.stages.last()
+            .and_then(|s| s.plan.mirror_current.as_ref())
+            .filter(|_| self.null_mirror_weights());
+        let pso = current.unwrap_or(&p.pso);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -5757,13 +5783,22 @@ impl State {
                 self.kept_unk.clear();
             }
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
-            // not run on two threads at once (`FirstBind`, #2624).
+            // not run on two threads at once (`FirstBind`, #2624). The mirror's
+            // companion is another PSO: a first bind of it must not count as
+            // `p.pso`'s, so it takes the lock at every (rare) bind.
             let set_pipeline = || {
-                p.first_bind.run(p.pso.as_raw() as usize, || unsafe {
-                    l.SetPipelineState(&p.pso)
-                })
+                let bind = || unsafe { l.SetPipelineState(pso) };
+                if current.is_some() {
+                    crate::pipeline::host::FirstBind::default().run(pso.as_raw() as usize, bind)
+                } else {
+                    p.first_bind.run(pso.as_raw() as usize, bind)
+                }
             };
-            if let Some(trace) = &p.bind_trace {
+            if current.is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("mirror: temporal weights unbound, the current light is drawn instead (said once, #3271)"));
+            }
+            if let Some(trace) = p.bind_trace.as_ref().filter(|_| current.is_none()) {
                 let (bind, elapsed_us) = if compute {
                     trace.measure(set_pipeline)
                 } else {
@@ -5776,7 +5811,7 @@ impl State {
                         kind = if compute { "compute" } else { "graphics" },
                         prewarmed = trace.prewarmed,
                         list = list_id,
-                        pso = format_args!("{:p}", p.pso.as_raw()),
+                        pso = format_args!("{:p}", pso.as_raw()),
                         blob = %trace.blob,
                         shaders = %p.name,
                         "PSO bind: SetPipelineState"
@@ -5785,12 +5820,16 @@ impl State {
             } else {
                 set_pipeline();
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            if current.is_some() {
+                list.keep(pso);
+            } else {
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            }
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -5849,7 +5888,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso.as_raw() as usize;
         let mut writes_buffers = false;
         for stage in &p.stages {
             let t = stage.translated();
@@ -5986,10 +6025,6 @@ impl State {
                             self.scratch.made = made;
                             return false;
                         };
-                        if gpu == 0 {
-                            self.scratch.made = made;
-                            return false;
-                        }
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
@@ -6224,24 +6259,33 @@ impl State {
                         }
                         continue;
                     }
-                    if srv
-                        && matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS)
-                    {
-                        let Some(gpu) = self.heap_metadata(list, slot) else {
-                            once!(slot, "draw: dropped, required view heap metadata unavailable");
-                            return false;
-                        };
-                        // SAFETY: an open list. The metadata lookup holds the
-                        // selected heap's buffer through list release.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                    if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                        // Ours, not the title's: the shader picks buffers
+                        // from the view heap by an index it computes.
+                        match self.heap_buffers(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == larp_shader::emit::SLOT_SHIFTS {
+                        // Ours, not the title's: the bytes each raw buffer
+                        // view of the bound view heap begins before the
+                        // title's view, which the shader adds to its offsets.
+                        match self.view_shifts(list) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                        }
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
-                        if !root_read_at(&mut self.sent, list, None, param, compute, kind) {
+                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -6253,7 +6297,7 @@ impl State {
                         let Ok(gpu) = self.root_srv(list, address, size, plan.biased(slot)) else {
                             return false;
                         };
-                        if !root_read_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
+                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -6269,15 +6313,15 @@ impl State {
                         .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = match block {
-                        Some(gpu) => Some(gpu),
+                        Some(gpu) => gpu,
                         None => match root_view(list, &mut self.memo, address, size) {
-                            Ok(view) => view,
+                            Ok(Some(gpu)) => gpu,
+                            Ok(None) => continue,
                             Err(_) => return false,
                         },
                     };
-                    if !root_read_at(&mut self.sent, list, gpu, param, compute, Arg::Cbv) {
-                        return false;
-                    }
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
             if !stage.promoted_cbvs.is_empty() {
@@ -6296,9 +6340,6 @@ impl State {
                         let Ok(gpu) = self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady) else {
                             return false;
                         };
-                        if gpu == 0 || gpu % 256 != 0 {
-                            return false;
-                        }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
                         }
@@ -6444,7 +6485,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_read_at`]): of its bytes in a block the list handed out
+    /// ([`root_srv_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -6500,18 +6541,6 @@ impl State {
                 None
             }
         })
-    }
-
-    /// Metadata is indexed by the shader. A generic zero buffer cannot
-    /// replace an unavailable stride or shift table of arbitrary length.
-    #[inline]
-    fn heap_metadata(&mut self, list: &HostList, slot: u8) -> Option<u64> {
-        match slot {
-            larp_shader::emit::SLOT_STRIDES => self.heap_buffers(list),
-            larp_shader::emit::SLOT_SHIFTS => self.view_shifts(list),
-            _ => None,
-        }
-        .filter(|&gpu| gpu != 0)
     }
 
     /// For a shader that reads buffers through descriptors from tables or
@@ -8236,19 +8265,19 @@ impl State {
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
-            return null_read_address();
+            return Ok(crate::shadow::zeros().unwrap_or(0));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
         let (address, size) = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
-                _ => return null_read_address(),
+                _ => return Ok(crate::shadow::zeros().unwrap_or(0)),
             },
-            None => return null_read_address(),
+            None => return Ok(crate::shadow::zeros().unwrap_or(0)),
         };
         if address == 0 || size == 0 {
-            return null_read_address();
+            return Ok(crate::shadow::zeros().unwrap_or(0));
         }
         // Use the fed heap directly when aligned. Only CPU-written ranges can
         // use cached scratch when a copy is needed.
@@ -8261,7 +8290,9 @@ impl State {
             }
             if crate::heapfeed::touches_cards_own(address, u64::from(size)) {
                 *steady_out = false;
-                return list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable);
+                return Ok(list
+                    .card_constants(shadow, address, u64::from(size))
+                    .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0)));
             }
             if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
                 return Ok(cached);
@@ -8273,7 +8304,7 @@ impl State {
             }
             // A full-length promoted SRV also reaches this CBV path.
             PromotedNull::Missed.mark(steady_out);
-            return null_read_address();
+            return Ok(crate::shadow::zeros().unwrap_or(0));
         }
         // Fast path 2: per-list cache for upload blocks, unwritten pieces, aligned
         // on-card buffers (scoped by prepare_cbv_cache),
@@ -8318,7 +8349,7 @@ impl State {
             return Ok(sg);
         }
         PromotedNull::Missed.mark(steady_out);
-        null_read_address()
+        Ok(crate::shadow::zeros().unwrap_or(0))
     }
 
     fn cached_srv(&self, key: (u32, u32, u32)) -> Option<(u64, u32)> {
@@ -8341,10 +8372,10 @@ impl State {
         &mut self,
         key: (u32, u32, u32),
         gpu: Option<u64>,
-        zeros: impl FnOnce(PromotedNull) -> Result<(u64, u32), UploadUnavailable>,
-    ) -> Result<(u64, u32), UploadUnavailable> {
+        zeros: impl FnOnce(PromotedNull) -> (u64, u32),
+    ) -> (u64, u32) {
         match gpu {
-            Some(va) if va != 0 => Ok(self.cache_srv_snapshot(key, va)),
+            Some(va) if va != 0 => self.cache_srv_snapshot(key, va),
             _ => zeros(PromotedNull::Missed),
         }
     }
@@ -8386,21 +8417,21 @@ impl State {
         let mut zeros = |why: PromotedNull| {
             why.mark(steady_out);
             inc_promoted_srv(9);
-            null_read_address().map(|gpu| (gpu, 0u32))
+            (crate::shadow::zeros().unwrap_or(0), 0u32)
         };
         let need = u64::from(max_bytes.max(16));
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
-            return zeros(PromotedNull::Described);
+            return Ok(zeros(PromotedNull::Described));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
         let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
-            return zeros(PromotedNull::Described);
+            return Ok(zeros(PromotedNull::Described));
         };
         let r = match decoded {
             crate::descriptor::DecodedRecord::Staged(r) => r,
             crate::descriptor::DecodedRecord::Constant(address, size) => {
                 if address == 0 || size == 0 || !address.is_multiple_of(4) {
-                    return zeros(PromotedNull::Described);
+                    return Ok(zeros(PromotedNull::Described));
                 }
                 if u64::from(size) >= need {
                     self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
@@ -8422,13 +8453,13 @@ impl State {
                     inc_promoted_srv(8);
                     return Ok((sg, 0));
                 }
-                return zeros(PromotedNull::Missed);
+                return Ok(zeros(PromotedNull::Missed));
             }
         };
         // Fast path 1: fed graphics heap (`carried_bytes`, zero locks, zero staging).
         if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
             if len == 0 || !at.is_multiple_of(4) {
-                return zeros(PromotedNull::Described);
+                return Ok(zeros(PromotedNull::Described));
             }
             let view_len = u64::from(len);
             if view_len >= need
@@ -8460,7 +8491,7 @@ impl State {
                         inc_promoted_srv(1);
                         return Ok((sg, 0));
                     }
-                    return zeros(PromotedNull::Missed);
+                    return Ok(zeros(PromotedNull::Missed));
                 }
                 if let Some(&sg) = self.fed_pad_gpu_cache.get(&pad_key) {
                     inc_promoted_srv(2);
@@ -8470,12 +8501,12 @@ impl State {
                     hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
                     inc_promoted_srv(11);
                     let Some(va) = list.card_srv_padded(copy, at, copy_len, need).filter(|&va| va != 0) else {
-                        return zeros(PromotedNull::Missed);
+                        return Ok(zeros(PromotedNull::Missed));
                     };
                     self.fed_pad_gpu_cache.insert(pad_key, va);
                     return Ok((va, 0));
                 }
-                return zeros(PromotedNull::Missed);
+                return Ok(zeros(PromotedNull::Missed));
             }
         }
         // Fast path 2: per-list cache keyed by immutable descriptor `(i, generation, max_bytes)`.
@@ -8485,7 +8516,7 @@ impl State {
             return Ok(cached);
         }
         let Some(view) = crate::descriptor::view_of_record(&r) else {
-            return zeros(PromotedNull::Missed);
+            return Ok(zeros(PromotedNull::Missed));
         };
         if !self.upload_blocks.entries.is_empty()
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
@@ -8513,16 +8544,16 @@ impl State {
                 inc_promoted_srv(4);
                 return Ok((sg, 0));
             }
-            return zeros(PromotedNull::Missed);
+            return Ok(zeros(PromotedNull::Missed));
         }
         if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view)? {
             if len == 0 || !address.is_multiple_of(4) || crate::shadow::in_null_page(address) {
-                return zeros(PromotedNull::Described);
+                return Ok(zeros(PromotedNull::Described));
             }
             let left = shadow.left(address);
             let refresh_len = len.min(left);
             if refresh_len == 0 {
-                return zeros(PromotedNull::Missed);
+                return Ok(zeros(PromotedNull::Missed));
             }
             let gpu = shadow.gpu(address);
             let offset = shadow.offset(address);
@@ -8541,7 +8572,7 @@ impl State {
                 unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
                 list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
                 inc_promoted_srv(10);
-                return self.bind_srv_snapshot(cache_key, Some(sg), zeros);
+                return Ok(self.bind_srv_snapshot(cache_key, Some(sg), zeros));
             }
             if !direct_ok
                 && shadow.pieces_buffer()
@@ -8570,11 +8601,11 @@ impl State {
                 return Ok(ans);
             }
             if copy_len == 0 && crate::host::shadow_pad_elide() {
-                return zeros(PromotedNull::Missed);
+                return Ok(zeros(PromotedNull::Missed));
             }
             inc_promoted_srv(6);
             let gpu = list.card_srv_padded(&shadow, address, copy_len, need);
-            return self.bind_srv_snapshot(cache_key, gpu, zeros);
+            return Ok(self.bind_srv_snapshot(cache_key, gpu, zeros));
         }
         // try_buffer_copy also returns None for a valid buffer whose
         // backing copy isn't available yet. Only the descriptor is stable.
@@ -8582,7 +8613,7 @@ impl State {
             Some((at, len)) if len != 0 && at.is_multiple_of(4) && !crate::shadow::in_null_page(at) => PromotedNull::Missed,
             _ => PromotedNull::Described,
         };
-        zeros(why)
+        Ok(zeros(why))
     }
 
     /// Lazily allocates (at most once per `(heap_key, encoded_shape)` per list)
@@ -12361,225 +12392,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_reads_require_live_backing() {
-        for kind in [Arg::Srv, Arg::Cbv] {
-            assert_eq!(
-                read_address(kind, Some(0x40000), || panic!()),
-                Some(0x40000)
-            );
-            assert_eq!(read_address(kind, None, || Some(0x80000)), Some(0x80000));
-            assert_eq!(read_address(kind, None, || None), None);
-            assert_eq!(read_address(kind, None, || Some(0)), None);
-            assert_eq!(read_address(kind, Some(0), || panic!()), None);
-        }
-        assert_eq!(read_address(Arg::Cbv, Some(0x40010), || panic!()), None);
-        assert_eq!(
-            read_address(Arg::Srv, Some(0x40010), || panic!()),
-            Some(0x40010)
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "isolated hardware test"]
-    fn required_buffer_metadata_follows_the_bound_heap() {
-        use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
-        let list = crate::host::host().unwrap().new_list().unwrap();
-        let mut state = Box::<State>::default();
-        for slot in [SLOT_STRIDES, SLOT_SHIFTS] {
-            assert!(state.heap_metadata(&list, slot).is_none());
-        }
-        let heap = crate::descriptor::test_view_heap();
-        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
-        let table = heap.host().unwrap();
-        for (slot, expected) in [
-            (SLOT_STRIDES, table.strides_gpu()),
-            (SLOT_SHIFTS, table.shifts_gpu()),
-        ] {
-            let actual = state.heap_metadata(&list, slot).unwrap();
-            assert_ne!(actual, 0);
-            assert_eq!(Some(actual), expected);
-        }
-        assert!(list.kept_for_test(table.strides_buffer().unwrap()));
-        assert!(list.kept_for_test(table.shifts_buffer().unwrap()));
-        state.set_heaps(&[]);
-        for slot in [SLOT_STRIDES, SLOT_SHIFTS] {
-            assert!(state.heap_metadata(&list, slot).is_none());
-        }
-        list.close();
-        list.release();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "isolated hardware test"]
-    fn missing_root_cbv_reads_zero_between_two_live_bindings() {
-        use crate::host::{
-            compile, host, root_param_constants, root_param_descriptor, root_signature_from_params,
-            transition,
-        };
-        use crate::hostmem::Pool;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::core::s;
-        let host = host().unwrap();
-        let list = host.new_list().unwrap();
-        let mut state = Box::<State>::default();
-        let params = [
-            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
-            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-            root_param_constants(1, 1),
-        ];
-        let root = root_signature_from_params(&host.device, &params).unwrap();
-        let code = compile(
-            r"
-                cbuffer Source : register(b0) { uint value; };
-                cbuffer Index : register(b1) { uint idx; };
-                RWByteAddressBuffer dest : register(u0);
-                [numthreads(1,1,1)]
-                void main() { dest.Store(4 * idx, value); }
-            ",
-            s!("main"),
-            s!("cs_5_1"),
-        )
-        .unwrap();
-        let (source, ptr) = host.shared_buffer(Pool::Copies, 65536).unwrap();
-        let output = host.uav_buffer(Pool::Copies, 4096).unwrap();
-        let back = host.read_back_buffer(Pool::Copies, 4096).unwrap();
-        let zeros = crate::shadow::zeros().unwrap();
-        assert_eq!(
-            root_view(&list, &mut state.memo, 0, 0).unwrap(),
-            Some(zeros)
-        );
-        // SAFETY: root descriptors, pipeline, and buffers stay live through the fence.
-        unsafe {
-            let sentinel = 0x12345678u32;
-            ptr.cast::<u32>().write(sentinel);
-            let address = source.GetGPUVirtualAddress();
-            assert_ne!(address, zeros);
-            let ps: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .unwrap();
-            let commands = &list.list;
-            commands.SetGraphicsRootSignature(&root);
-            commands.SetComputeRootSignature(&root);
-            commands.SetPipelineState(&ps);
-            commands.ResourceBarrier(&[transition(
-                &output,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-            commands.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
-            // Check both root caches and read back the three compute dispatches.
-            for compute in [false, true] {
-                for (i, gpu) in [Some(address), None, Some(address)].into_iter().enumerate() {
-                    assert!(root_read_at(
-                        &mut state.sent,
-                        &list,
-                        gpu,
-                        0,
-                        compute,
-                        Arg::Cbv
-                    ));
-                    let sent = state.sent.at(compute, 0);
-                    assert_eq!(sent.kind, Arg::Cbv as u8);
-                    assert_eq!(sent.value, gpu.unwrap_or(zeros));
-                    if compute {
-                        commands.SetComputeRoot32BitConstant(2, i as u32, 0);
-                        commands.Dispatch(1, 1, 1);
-                    }
-                }
-                assert!(!root_read_at(
-                    &mut state.sent,
-                    &list,
-                    Some(0),
-                    0,
-                    compute,
-                    Arg::Cbv
-                ));
-                assert!(!root_read_at(
-                    &mut state.sent,
-                    &list,
-                    Some(address + 4),
-                    0,
-                    compute,
-                    Arg::Cbv
-                ));
-            }
-            commands.ResourceBarrier(&[transition(
-                &output,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            commands.CopyBufferRegion(&back, 0, &output, 0, 12);
-            list.close();
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            host.run_own(commands, &fence, 1).unwrap();
-            let now = std::time::Instant::now();
-            while fence.GetCompletedValue() < 1 {
-                assert!(now.elapsed().as_secs() < 5);
-                std::thread::yield_now();
-            }
-            host.device.GetDeviceRemovedReason().unwrap();
-            let mut mapped = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut mapped)).unwrap();
-            let got = mapped.cast::<[u32; 3]>().read_unaligned();
-            back.Unmap(0, None);
-            println!("GPU readback for valid, missing, valid CBVs: {got:x?}");
-            assert_eq!(got, [sentinel, 0, sentinel]);
-            list.release();
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires an isolated D3D12 device"]
-    fn missing_promoted_views_use_live_aligned_backing() {
-        let list = crate::host::host().expect("D3D12 host").new_list().unwrap();
-        let mut state = State::default();
-        let fallback = null_read_address().unwrap();
-        assert_ne!(fallback, 0);
-        assert_eq!(fallback % 256, 0);
-        for compute in [false, true] {
-            assert_eq!(
-                state.promoted_cbv_gpu(&list, compute, 0, 0).unwrap(),
-                fallback
-            );
-            let mut steady = true;
-            assert_eq!(
-                state
-                    .promoted_srv_gpu(&list, compute, 0, 0, 65536, &mut steady)
-                    .unwrap(),
-                (fallback, 0)
-            );
-            assert_eq!(
-                root_view(&list, &mut state.memo, 0x2000, 256).unwrap(),
-                Some(fallback)
-            );
-        }
-        list.close();
-        list.release();
-    }
-
-    #[test]
-    fn failed_zero_buffer_does_not_cache_a_promoted_snapshot() {
-        let mut state = State::default();
-        let key = (7, 3, 16);
-        for missing in [None, Some(0)] {
-            let result = state.bind_srv_snapshot(key, missing, |_| Err(UploadUnavailable));
-            assert!(result.is_err());
-            assert_eq!(state.cached_srv(key), None);
-        }
-    }
-
-    #[test]
     fn world_draws_track_continuous_frames_and_reset_on_a_light_frame() {
         let world = WorldDraws::new();
         assert_eq!(world.elapsed(), None);
@@ -12795,7 +12607,7 @@ mod tests {
             sent.forget(false, 2);
             assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
             assert_eq!(sent.update_constants(false, 13, &a), None);
-            sent.begin(false);
+            sent.begin(false, (0, 0, 0));
             assert_eq!(sent.update_constants(false, 13, &a), Some(0..32));
             assert_eq!(sent.update_constants(false, 2, &b), Some(0..33));
             assert_eq!(sent.update_constants(true, 13, &b), None);
@@ -12810,7 +12622,7 @@ mod tests {
         let mut sent = Sent::default();
         assert_eq!(sent.update_constants(true, 0, &[5]), Some(0..1));
         for param in 1..16 {
-            sent.begin(false);
+            sent.begin(false, (0, 0, 0));
             let (first, second) = if param % 2 == 0 {
                 (param, 0)
             } else {
@@ -14795,6 +14607,59 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
+    fn sent_invalidates_static_root_bindings_on_epoch_or_texture_write_change() {
+        let mut sent = Sent::default();
+        let e0 = (10, 3, 7);
+        sent.begin(false, e0);
+        sent.begin(true, e0);
+
+        // Seed graphics and compute bind points with every Arg kind.
+        for compute in [false, true] {
+            for (param, kind, val) in [
+                (0u32, Arg::Table, 0x1000u64),
+                (1, Arg::Srv, 0x2000),
+                (2, Arg::Cbv, 0x3000),
+                (3, Arg::Uav, 0x4000),
+            ] {
+                let h = sent.at(compute, param);
+                h.kind = kind as u8;
+                h.value = val;
+            }
+            let hc = sent.at(compute, 4);
+            hc.kind = Arg::Constants as u8;
+            hc.set_words(&[1, 2, 3, 4]);
+        }
+
+        // Same epoch preserves every cached binding on both bind points.
+        sent.sync_epoch(false, e0);
+        assert_eq!(sent.at(false, 0).kind, Arg::Table as u8);
+        assert_eq!(sent.at(false, 1).kind, Arg::Srv as u8);
+        assert_eq!(sent.at(false, 2).kind, Arg::Cbv as u8);
+        assert_eq!(sent.at(false, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(false, 4).kind, Arg::Constants as u8);
+
+        // Bumping indirect_epoch invalidates Table/Srv/Cbv on graphics only,
+        // keeping Uav, Constants, and compute untouched.
+        let e1 = (10, 4, 7);
+        sent.sync_epoch(false, e1);
+        assert_eq!(sent.at(false, 0).kind, 0);
+        assert_eq!(sent.at(false, 1).kind, 0);
+        assert_eq!(sent.at(false, 2).kind, 0);
+        assert_eq!(sent.at(false, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(false, 4).kind, Arg::Constants as u8);
+        assert_eq!(sent.at(true, 0).kind, Arg::Table as u8);
+
+        // Bumping texture_writes invalidates Table/Srv/Cbv on compute too.
+        let e2 = (10, 4, 8);
+        sent.sync_epoch(true, e2);
+        assert_eq!(sent.at(true, 0).kind, 0);
+        assert_eq!(sent.at(true, 1).kind, 0);
+        assert_eq!(sent.at(true, 2).kind, 0);
+        assert_eq!(sent.at(true, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(true, 4).kind, Arg::Constants as u8);
+    }
+
+    #[test]
     fn bundle_with_placeholder_hits_bundle_cache() {
         let mut state = State::default();
         state.singles = SingleSlots { heap: 7, remaining: 9..15 };
@@ -14872,8 +14737,8 @@ mod promoted_stage_cache_tests {
             }
             let (gpu, _) = s.bind_srv_snapshot(key, scratch, |why| {
                 why.mark(steady);
-                Ok((NULL_SRV, 0))
-            }).unwrap();
+                (NULL_SRV, 0)
+            });
             assert_eq!(*steady, gpu == REAL_SRV);
             gpu
         };
@@ -15173,3 +15038,7 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/mirror_draw.rs"]
+mod mirror_draw_tests;

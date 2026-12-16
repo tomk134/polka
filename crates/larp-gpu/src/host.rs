@@ -967,7 +967,6 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
-    crate::rt::trim_live_tables();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -11608,6 +11607,13 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // What the lists name is used now: back on the card if it is away.
+        if crate::coldmem::on() {
+            let now = moment();
+            for list in runs {
+                list.touch_named(now);
+            }
+        }
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -13236,10 +13242,28 @@ impl HostList {
         self.rt_read.store(true, Ordering::Relaxed);
     }
 
+    #[inline(always)]
+    fn mark_rt_write(rt_write: &std::sync::atomic::AtomicBool, indirect_epoch: &std::sync::atomic::AtomicU64) {
+        rt_write.store(true, Ordering::Relaxed);
+        indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Notes that this list recorded a ray-tracing structure/positions write so
-    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    /// cross-queue submissions carrying RT reads or writes are ordered against it,
+    /// and advances the invalidation epoch so subsequent draws/dispatches on the
+    /// same list re-emit static-while-set root bindings (e.g. RTAS SRVs).
     pub(crate) fn note_rt_write(&self) {
-        self.rt_write.store(true, Ordering::Relaxed);
+        Self::mark_rt_write(&self.rt_write, &self.indirect_epoch);
+    }
+
+    /// The list is about to be submitted: every texture it names is used at
+    /// `now` (`crate::coldmem`).
+    fn touch_named(&self, now: u64) {
+        if self.has_dirty(DIRTY_NAMED) {
+            for n in self.named.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                crate::coldmem::touch(&n._copy, now);
+            }
+        }
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -19344,6 +19368,17 @@ mod lazy_touch_and_submit_tests {
                 assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_SCRATCH | a | b);
             }
         }
+    }
+
+    #[test]
+    fn note_rt_write_advances_indirect_epoch() {
+        let rt_write = std::sync::atomic::AtomicBool::new(false);
+        let epoch = std::sync::atomic::AtomicU64::new(5);
+        HostList::mark_rt_write(&rt_write, &epoch);
+        assert!(rt_write.load(Ordering::Relaxed));
+        assert_eq!(epoch.load(Ordering::Relaxed), 6);
+        HostList::mark_rt_write(&rt_write, &epoch);
+        assert_eq!(epoch.load(Ordering::Relaxed), 7);
     }
 
     #[test]

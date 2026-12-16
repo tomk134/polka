@@ -1165,6 +1165,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Whether it may go to the PC's memory when nothing uses it, and
+    /// whether it is there (`crate::coldmem`).
+    cold: crate::coldmem::Cold,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1539,6 +1542,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     if let Some(m) = r.host.made.get() {
+        crate::coldmem::touch(&m.0, crate::host::moment());
         return Some(m.clone());
     }
     if !make || r.host.refused.load(Relaxed) {
@@ -1566,7 +1570,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let mut pool_bytes = 0;
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, Some(&mut pool_bytes)) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1604,7 +1609,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.casts = casts;
     }
     COPIES_MADE.fetch_add(1, Relaxed);
+    host.cold.may = crate::coldmem::may(pool_bytes == 0, twin.is_some(), host.bytes);
     let host = std::sync::Arc::new(host);
+    if host.cold.may {
+        crate::coldmem::made(&host);
+    }
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
     // submission, and fed from then on. Under the lock: a thread that
@@ -1896,7 +1905,17 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            cold: crate::coldmem::Cold::default(),
         }
+    }
+
+    /// The bytes the host gives it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn cold(&self) -> &crate::coldmem::Cold {
+        &self.cold
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2048,6 +2067,7 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::coldmem::freed(self);
         crate::host::invalidate_target_views();
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
@@ -2243,6 +2263,8 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// `placed_bytes`: the bytes of a heap's piece it is, left as it is for a
+/// committed one.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2464,6 +2486,8 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            } else if let Some(out) = placed_bytes {
+                *out = host_bytes(plain);
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

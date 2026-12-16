@@ -416,6 +416,8 @@ pub(crate) fn append_bracket(
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
 ) {
+    // A list of the layer's is about to use it: back on the card if it is away.
+    crate::coldmem::touch(texture, crate::host::moment());
     #[cfg(feature = "diagnostics")]
     let start = there.len();
     for (sub, layout) in texture.layouts() {

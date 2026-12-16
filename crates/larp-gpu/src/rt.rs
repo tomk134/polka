@@ -79,15 +79,6 @@
 //! (`shader_replace`, `positions` in its `.views`) reads both through root UAVs
 //! ([`SLOT_POOL`], [`SLOT_INSTANCES`]).
 //!
-//! In a `diagnostics` build the debug report splits same-call reuse by decoder.
-//! Packed refit counts use the final BLAS build flags. Output bytes sum the
-//! aligned slots of actual dispatches on those refits. No bytes are cached for
-//! reuse across calls. These counts include recordings a caller later abandons.
-//! With `LARP_CARD_TIMES=1`, compare the two decoder passes on the same route.
-//! Their queue times include full builds and only cover lists that land. A
-//! missed decoder boundary suppresses both times on that queue for the report.
-//! Repeated addresses alone cannot prove reuse is safe.
-//!
 //! **Memory where it is used.** The blocks of the title's structure memory and the positions'
 //! pool are named by addresses that must not change, and are used in a small part of their
 //! size: each is a reserved buffer whose memory is mapped chunk by chunk where it is used
@@ -400,69 +391,20 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs {
-    free: BTreeMap<u64, u64>,
-    /// Every run starting before `resume` has at most `prefix_max` bytes.
-    /// Use `u64::MAX` when the bound covers the whole map.
-    resume: u64,
-    prefix_max: u64,
-}
+struct Runs(BTreeMap<u64, u64>);
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs {
-            free: BTreeMap::from([(0, len)]),
-            resume: 0,
-            prefix_max: 0,
-        }
+        Runs(BTreeMap::from([(0, len)]))
     }
 
-    /// Skip the prefix only if even its upper bound is too small. A smaller
-    /// request can still take an earlier run without invalidating the bound:
-    /// taking bytes only shortens a run and moves its start to the right.
-    fn find(&mut self, len: u64) -> Option<(u64, u64)> {
-        let start = if len > self.prefix_max {
-            self.resume
-        } else {
-            0
-        };
-        if start == u64::MAX {
-            return None;
-        }
-        let mut largest = if start == 0 { 0 } else { self.prefix_max };
-        for (&at, &free) in self.free.range(start..) {
-            if free < len {
-                largest = largest.max(free);
-                continue;
-            }
-            if at >= self.resume {
-                self.resume = at;
-                self.prefix_max = largest;
-            }
-            return Some((at, free));
-        }
-        self.resume = u64::MAX;
-        self.prefix_max = largest;
-        None
-    }
-
-    /// Take `len` bytes from the first run that fits.
+    /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        // No search needed on an unfragmented buffer.
-        let (at, free) = if self.free.len() <= 1 {
-            let entry = self.free.first_entry()?;
-            if *entry.get() < len {
-                return None;
-            }
-            entry.remove_entry()
-        } else {
-            let (at, free) = self.find(len)?;
-            self.free.remove(&at);
-            (at, free)
-        };
+        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
+        self.0.remove(&at);
         if free > len {
-            self.free.insert(at + len, free - len);
+            self.0.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -470,75 +412,17 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.free.range(..at).next_back()
+        if let Some((&before, &l)) = self.0.range(..at).next_back()
             && before + l == at
         {
-            self.free.remove(&before);
+            self.0.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.free.remove(&(at + len)) {
+        if let Some(l) = self.0.remove(&(at + len)) {
             n += l;
         }
-        // A returned range can join both neighbours. Check the combined
-        // run before letting a later search skip it.
-        if from < self.resume && n > self.prefix_max {
-            self.resume = from;
-        }
-        self.free.insert(from, n);
-    }
-}
-
-#[cfg(test)]
-mod runs_tests {
-    use super::Runs;
-
-    #[test]
-    fn first_fit_after_a_miss_and_a_two_sided_merge() {
-        let mut runs = Runs::new(256);
-        assert_eq!(runs.take(272), None);
-        for i in 0..8 {
-            assert_eq!(runs.take(32), Some(i * 32));
-        }
-        assert_eq!(runs.take(16), None);
-        for at in [32, 96, 160] {
-            runs.give(at, 32);
-        }
-        assert_eq!(runs.take(48), None);
-        assert_eq!(runs.take(64), None);
-        assert_eq!(runs.take(32), Some(32));
-        runs.give(32, 32);
-        runs.give(64, 32);
-        assert_eq!(runs.take(80), Some(32));
-        assert_eq!(runs.take(16), Some(112));
-        assert_eq!(runs.take(32), Some(160));
-    }
-
-    #[test]
-    fn first_fit_matches_a_linear_search_during_reuse() {
-        let mut runs = Runs::new(4096);
-        let mut live = [None; 64];
-        let mut seed = 1u32;
-        for _ in 0..4096 {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let slot = &mut live[(seed >> 26) as usize];
-            if let Some((at, len)) = slot.take() {
-                runs.give(at, len);
-            }
-            let len = u64::from(1 + (seed >> 16) % 12) * 16;
-            let first = runs
-                .free
-                .iter()
-                .find(|&(_, &n)| n >= len)
-                .map(|(&at, _)| at);
-            let taken = runs.take(len);
-            assert_eq!(taken, first);
-            *slot = taken.map(|at| (at, len));
-        }
-        for (at, len) in live.into_iter().flatten() {
-            runs.give(at, len);
-        }
-        assert_eq!(runs.take(4096), Some(0));
+        self.0.insert(from, n);
     }
 }
 
@@ -784,6 +668,9 @@ const C_DECODED: usize = 12;
 /// Geometries of vertex format 16 decoded, and their vertices.
 const C_POSITIONS: usize = 13;
 const C_POSITION_VERTICES: usize = 14;
+/// Decoder dispatches saved by sharing the preceding result in the same call.
+#[cfg(feature = "diagnostics")]
+static DECODES_REUSED: AtomicU64 = AtomicU64::new(0);
 /// The title's build, rehydrate and copy calls.
 const C_CALL_BUILDS: usize = 15;
 const C_CALL_REHYDRATES: usize = 16;
@@ -855,25 +742,9 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 const C_UPDATE_RESIZED: usize = 52;
 /// Compaction requests made as full-size clones for NVIDIA under Wine.
 const C_COMPACT_WHOLE: usize = 53;
-// Recorded work, including command lists that might never be submitted (#1986).
-#[cfg(feature = "diagnostics")]
-const C_INDEX_REUSED: usize = C_COMPACT_WHOLE + 1;
-#[cfg(feature = "diagnostics")]
-const C_POSITION_REUSED: usize = C_INDEX_REUSED + 1;
-#[cfg(feature = "diagnostics")]
-const C_PACKED_REFITS: usize = C_POSITION_REUSED + 1;
-#[cfg(feature = "diagnostics")]
-const C_REFIT_DECODED: usize = C_PACKED_REFITS + 1;
-#[cfg(feature = "diagnostics")]
-const C_REFIT_REUSED: usize = C_REFIT_DECODED + 1;
-#[cfg(feature = "diagnostics")]
-const C_REFIT_BYTES: usize = C_REFIT_REUSED + 1;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-#[cfg(feature = "diagnostics")]
-const C_REFUSED: usize = C_REFIT_BYTES + 1;
-#[cfg(not(feature = "diagnostics"))]
-const C_REFUSED: usize = C_COMPACT_WHOLE + 1;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -2054,7 +1925,7 @@ const LIVE_SCOPED: usize = 4;
 
 /// The [`Live`]s made at one count of [`BOTTOMS`]: the one every list may
 /// use, and those scoped to one list ([`Live::list`]). Entries of an older
-/// count leave the cache on replacement or in [`trim_live_tables`].
+/// count are let go of when one of a newer count is kept.
 struct LiveCache<T> {
     at: u64,
     shared: Option<Arc<T>>,
@@ -2110,39 +1981,8 @@ impl<T> LiveCache<T> {
     }
 }
 
-/// A change of bottom levels can be followed by a long gap with no top-level
-/// builds. No list can reuse the old tables then, but the cache still holds
-/// their position ranges, slab leases and sparse spans. Retire them only if
-/// already obsolete at the previous sweep, letting normal rebuilds evict them.
-fn take_stale_tables<T>(
-    cache: &std::sync::RwLock<LiveCache<T>>,
-    current: u64,
-    previous: &AtomicU64,
-) -> Option<LiveCache<T>> {
-    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
-    // Skip a busy cache. In particular a rebuild can be uploading a table.
-    let mut kept = cache.try_write().ok()?;
-    if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
-        return None;
-    }
-    let empty = LiveCache {
-        at: current,
-        ..LiveCache::new()
-    };
-    Some(std::mem::replace(&mut *kept, empty))
-}
-
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
-
-/// Once per host sweep. Retire outside the cache lock. Recordings and
-/// standing top levels keep their own references to the resources they use.
-pub(crate) fn trim_live_tables() {
-    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
-    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
-        crate::host::retire(old);
-    }
-}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -2317,27 +2157,32 @@ fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     }
 }
 
-/// Visit each title in slot order once. Keep the first 32 addresses inline
-/// and use a set only for later addresses.
-fn distinct_titles(slots: &[SlotSeen]) -> impl Iterator<Item = u64> + '_ {
-    let mut inline = [0; 32];
-    let mut len = 0;
-    let mut spill = crate::host::FastSet::default();
-    slots.iter().map(|slot| slot.title).filter(move |&title| {
-        if inline[..len].contains(&title) {
+/// The distinct title addresses of a dispatch's heap slots: the first 32
+/// inline (a frame's views of top levels are few), the rest in a set.
+#[derive(Default)]
+struct Titles {
+    inline: [u64; 32],
+    len: usize,
+    spill: crate::host::FastSet<u64>,
+}
+
+impl Titles {
+    /// True the first time `title` is inserted.
+    fn insert(&mut self, title: u64) -> bool {
+        if self.inline[..self.len].contains(&title) {
             return false;
         }
-        if len < inline.len() {
-            inline[len] = title;
-            len += 1;
+        if self.len < self.inline.len() {
+            self.inline[self.len] = title;
+            self.len += 1;
             return true;
         }
-        if spill.is_empty() {
-            // Many slots can share a title. Bound the initial reservation.
-            spill.reserve((slots.len() - len).min(inline.len()));
-        }
-        spill.insert(title)
-    })
+        self.spill.insert(title)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inline[..self.len].iter().copied().chain(self.spill.iter().copied())
+    }
 }
 
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
@@ -3204,8 +3049,12 @@ fn slot_owners(
         std::mem::replace(slots, read_slots(heap.as_ref()))
     };
     if let Some(m) = guard.as_ref() {
+        let mut titles = Titles::default();
+        for slot in slots.iter() {
+            titles.insert(slot.title);
+        }
         let built = heap.as_ref().map(|h| &h.built);
-        for title in distinct_titles(slots) {
+        for title in titles.iter() {
             if let Some(s) = m.get(&title).filter(|s| s.top) {
                 let g = built.and_then(|b| b.get(&title)).and_then(|shown| shown.generation.as_ref());
                 readers_into(s, g, held);
@@ -3393,8 +3242,6 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
-    #[cfg(feature = "diagnostics")]
-    index_work: IndexWork,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -3919,8 +3766,6 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        index_work: IndexWork::default(),
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -4811,62 +4656,21 @@ mod indexed_table_tests {
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
 #[derive(Default)]
-struct LastDecode<const N: usize> {
-    last: Option<(u64, [u32; N], u64)>,
-    #[cfg(feature = "diagnostics")]
-    reused: u64,
-}
+struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
 
 impl<const N: usize> LastDecode<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.last
+        if let Some((old, params, output)) = self.0
             && old == source
             && params == constants
         {
             #[cfg(feature = "diagnostics")]
-            {
-                self.reused += 1;
-            }
+            DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
             return output;
         }
         dispatch();
-        self.last = Some((source, constants, next));
+        self.0 = Some((source, constants, next));
         next
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) const INDEX_DECODE_ZONE: &str = "layer: packed index decoding";
-#[cfg(feature = "diagnostics")]
-pub(crate) const POSITION_DECODE_ZONE: &str = "layer: quantised position decoding";
-
-/// Packed index outputs dispatched for one job. No addresses or contents
-/// survive the recording call. A shared result still reserves its output slot.
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct IndexWork {
-    dispatches: u64,
-    reused: u64,
-    bytes: u64,
-}
-
-#[cfg(feature = "diagnostics")]
-impl IndexWork {
-    fn dispatch(&mut self, triangles: u32) {
-        self.dispatches += 1;
-        self.bytes += decoded_indices(triangles);
-    }
-
-    // Use the recorded flags, after any promotion to a full build. Only
-    // bottom levels have packed geometries. This does not prove input stability.
-    fn count_refit(&self, counts: &[AtomicU64], flags: u32) {
-        if flags & PERFORM_UPDATE == 0 || (self.dispatches == 0 && self.reused == 0) {
-            return;
-        }
-        counts[C_PACKED_REFITS].fetch_add(1, Ordering::Relaxed);
-        counts[C_REFIT_DECODED].fetch_add(self.dispatches, Ordering::Relaxed);
-        counts[C_REFIT_REUSED].fetch_add(self.reused, Ordering::Relaxed);
-        counts[C_REFIT_BYTES].fetch_add(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -5044,13 +4848,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut at = 0u64;
         let mut indices = LastDecode::default();
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::cardzones::own(l, INDEX_DECODE_ZONE);
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            #[cfg(feature = "diagnostics")]
-            let reused_before = indices.reused;
             for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 // SAFETY: geometry() produces only triangle descriptions.
                 let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
@@ -5064,21 +4864,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     }
                     C[C_DECODED].fetch_add(1, Ordering::Relaxed);
-                    #[cfg(feature = "diagnostics")]
-                    job.index_work.dispatch(triangles);
                 });
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
                 at += decoded_indices(triangles);
             }
-            #[cfg(feature = "diagnostics")]
-            {
-                // A zero-byte batch skips this loop. Only actual hits count.
-                job.index_work.reused = indices.reused - reused_before;
-            }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::cardzones::own(l, POSITION_DECODE_ZONE);
             ready.positions.bind(l);
         }
         let mut positions = LastDecode::default();
@@ -5098,16 +4889,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::cardzones::own(l, "layer: ray-tracing input preparation");
-            if indices.reused != 0 {
-                C[C_INDEX_REUSED].fetch_add(indices.reused, Ordering::Relaxed);
-            }
-            if positions.reused != 0 {
-                C[C_POSITION_REUSED].fetch_add(positions.reused, Ordering::Relaxed);
             }
         }
         passes = true;
@@ -5540,12 +5321,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
-            #[cfg(feature = "diagnostics")]
-            {
-                jobs[*k]
-                    .index_work
-                    .count_refit(&C, desc.Inputs.Flags.0 as u32);
-            }
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
@@ -5707,88 +5482,6 @@ mod build_batch_tests {
         let mut refit = LastDecode::default();
         assert_eq!(refit.output(0x1000, params, 0xa000, || calls += 1), 0xa000);
         assert_eq!(calls, 3);
-    }
-
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn decoder_reuse_is_local_to_each_pass_and_recording() {
-        let mut decoded = Vec::new();
-        // Abandon the first recording, then build and refit after rewriting the same source.
-        for contents in [1, 2, 3] {
-            let mut indices = LastDecode::default();
-            let mut positions = LastDecode::default();
-            let params = [43, 0, 0, 128, 1024];
-            indices.output(0x1000, params, 0x8000, || decoded.push(contents));
-            indices.output(0x1000, params, 0x8200, || panic!("duplicate index decode"));
-            for next in [0x8400, 0x8500, 0x8600] {
-                positions.output(0x2000, [16, 12, 0, 0], next, || {});
-            }
-            assert_eq!((indices.reused, positions.reused), (1, 2));
-        }
-        assert_eq!(decoded, [1, 2, 3]);
-    }
-
-    #[test]
-    fn decoder_counters_fit_between_compaction_and_refusals() {
-        #[cfg(feature = "diagnostics")]
-        assert_eq!(
-            [
-                super::C_INDEX_REUSED,
-                super::C_POSITION_REUSED,
-                super::C_PACKED_REFITS,
-                super::C_REFIT_DECODED,
-                super::C_REFIT_REUSED,
-                super::C_REFIT_BYTES,
-                super::C_REFUSED,
-            ],
-            std::array::from_fn(|i| super::C_COMPACT_WHOLE + 1 + i),
-        );
-        #[cfg(not(feature = "diagnostics"))]
-        assert_eq!(super::C_REFUSED, super::C_COMPACT_WHOLE + 1);
-    }
-
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn packed_refits_count_only_dispatched_output_slots() {
-        use super::{IndexWork, PERFORM_UPDATE, resolved_build_flags};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let counts = [const { AtomicU64::new(0) }; super::C_REFUSED];
-        let read = || {
-            [
-                super::C_PACKED_REFITS,
-                super::C_REFIT_DECODED,
-                super::C_REFIT_REUSED,
-                super::C_REFIT_BYTES,
-            ]
-            .map(|i| counts[i].load(Ordering::Relaxed))
-        };
-        let source = Some((false, true, 1, 7));
-        let resolve = |sig| resolved_build_flags(1 | PERFORM_UPDATE, source, false, sig, false);
-        let mut indices = LastDecode::default();
-        let mut work = IndexWork::default();
-        for (triangles, next) in [(1, 0x8000), (43, 0x8100), (43, 0x8300)] {
-            indices.output(0x1000, [triangles, 0, 0, 128, 1024], next, || {
-                work.dispatch(triangles)
-            });
-        }
-        work.reused = indices.reused;
-        work.count_refit(&counts, 1);
-        work.count_refit(&counts, resolve(8)); // Layout change promotes the update to a full build.
-        // A zero-byte batch skips decoding even with packed geometries.
-        assert_eq!(super::decoded_indices(0), 0);
-        IndexWork::default().count_refit(&counts, resolve(7));
-        assert_eq!(read(), [0; 4]);
-        work.count_refit(&counts, resolve(7));
-        assert_eq!(read(), [1, 2, 1, 256 + 512]);
-
-        let mut shared = IndexWork::default();
-        let reused_before = indices.reused;
-        indices.output(0x1000, [43, 0, 0, 128, 1024], 0x8500, || {
-            shared.dispatch(43)
-        });
-        shared.reused = indices.reused - reused_before;
-        shared.count_refit(&counts, resolve(7));
-        assert_eq!(read(), [2, 2, 2, 256 + 512]);
     }
 
     #[test]
@@ -7443,18 +7136,7 @@ pub(crate) fn report(frames: f64) {
         lp(L_NO_GEOMETRY),
         lp(L_UNREADABLE),
         lp(L_TAKEN),
-        per(C_INDEX_REUSED) + per(C_POSITION_REUSED),
-    );
-    tracing::debug!(
-        "  host ray tracing, recorded per frame: packed index reuses {:.2}, position reuses {:.2}; \
-         BLAS refits with packed indices {:.2}, index dispatches on those refits {:.2}, \
-         reuses {:.2}, aligned dispatch output {:.0} bytes",
-        per(C_INDEX_REUSED),
-        per(C_POSITION_REUSED),
-        per(C_PACKED_REFITS),
-        per(C_REFIT_DECODED),
-        per(C_REFIT_REUSED),
-        per(C_REFIT_BYTES),
+        DECODES_REUSED.swap(0, Ordering::Relaxed) as f64 / frames,
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
@@ -8205,10 +7887,9 @@ mod triangles_shader_tests {
 #[cfg(test)]
 mod cpu_overhaul_tests {
     use super::{
-        AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers,
-        PublishedInto, Recordings, SLOTS_EPOCH, Shown, SlotNow, SlotSeen, Structure, Versions,
-        distinct_titles, heap_slots_mut, map, map_read, publish_builds, readers_into, slot_owners,
-        slots_snapshot, still_previous,
+        AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers, PublishedInto,
+        Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions, heap_slots_mut, map, map_read,
+        publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -8231,25 +7912,16 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn titles_deduplicate_inline_and_past_the_inline_window() {
-        for count in [0u64, 1, 31, 32, 33, 40, 64, 65, 256] {
-            let titles: Vec<_> = (0..count)
-                .map(|i| if i == 1 { u64::MAX } else { i << 32 })
-                .collect();
-            let slots: Vec<_> = titles
-                .iter()
-                .chain(titles.iter().rev())
-                .enumerate()
-                .map(|(i, &title)| SlotSeen {
-                    handle: i as u64,
-                    title,
-                    now: None,
-                })
-                .collect();
-            assert!(
-                distinct_titles(&slots).eq(titles),
-                "{count} distinct titles"
-            );
+        let mut t = Titles::default();
+        for i in 0..40u64 {
+            assert!(t.insert(i * 0x100));
         }
+        for i in 0..40u64 {
+            assert!(!t.insert(i * 0x100), "a repeat of {i}");
+        }
+        let mut all: Vec<_> = t.iter().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 
     /// The batched readers keep the newest, every other outstanding
@@ -8304,58 +7976,6 @@ mod cpu_overhaul_tests {
         assert!(c.put(5, Some(1), stale).is_empty());
         assert!(c.get(5, 1).is_none());
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
-    }
-
-    #[test]
-    fn stale_tables_retire_together_without_releasing_recorded_owners() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
-        let previous = std::sync::atomic::AtomicU64::new(0);
-        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
-        let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
-            .map(|id| {
-                let table = Arc::new(id);
-                let weak = Arc::downgrade(&table);
-                cache.write().unwrap().put(5, Some(id), table);
-                weak
-            })
-            .collect();
-        let recording = cache.read().unwrap().get(5, 0).unwrap();
-        assert!(sweep(5).is_none());
-        assert!(sweep(5).is_none());
-        assert!(sweep(6).is_none());
-        let reader = cache.read().unwrap();
-        assert!(sweep(6).is_none());
-        drop(reader);
-
-        let old = sweep(7).unwrap();
-        assert!(cache.read().unwrap().get(5, 0).is_none());
-        assert!(sweep(8).is_none());
-        assert!(sweep(8).is_none());
-        assert!(tables.iter().all(|t| t.upgrade().is_some()));
-        drop(old);
-        assert!(tables[1..].iter().all(|t| t.upgrade().is_none()));
-        assert_eq!(*recording, 0);
-        drop(recording);
-        assert!(tables[0].upgrade().is_none());
-    }
-
-    #[test]
-    fn rebuild_between_sweeps_keeps_the_new_table() {
-        let cache = std::sync::RwLock::new(LiveCache::new());
-        let previous = std::sync::atomic::AtomicU64::new(0);
-        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
-        cache.write().unwrap().put(5, None, Arc::new(50));
-        assert!(sweep(6).is_none());
-        let old = cache.write().unwrap().put(6, None, Arc::new(60));
-        assert_eq!(old.len(), 1);
-        assert!(sweep(7).is_none());
-        assert_eq!(cache.read().unwrap().get(6, 1).as_deref(), Some(&60));
-        assert!(sweep(7).is_some());
-        let mut kept = cache.write().unwrap();
-        kept.put(6, None, Arc::new(61));
-        assert!(kept.get(6, 1).is_none());
-        kept.put(7, None, Arc::new(70));
-        assert_eq!(kept.get(7, 1).as_deref(), Some(&70));
     }
 
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).

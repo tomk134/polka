@@ -5,11 +5,13 @@ Polka is literally [VODKA](https://github.com/skuza-oss/vodka) with some tweaks.
 What is different:
 
 - **Frame Warp fork work**: Frame Warp in line with DLSS frame generation (frame generation gets the depth, motion vectors and camera of the warped picture), stick and camera learning changes, truekeys mouse support.
-- **64 open VODKA pull requests applied** (memory and CPU work that fits onto v0.7.6 without touching the shader cache): #2002 #2006 #2034 #2037 #2040 #2043 #2044 #2048 #2057 #2069 #2115 #2125 #2143 #2149 #2258 #2274 #2298 #2412 #2451 #2473 #2552 #2656 #2665 #2701 #2706 #2710 #2712 #2714 #2718 #2725 #2737 #2745 #2757 #2764 #2770 #2779 #2787 #2800 #2806 #2817 #2834 #2843 #2844 #2858 #2864 #2866 #2867 #2869 #2871 #2874 #2886 #2892 #2946 #2954 #2976 #3009 #3020 #3033 #3089 #3100 #3132 #3233 #3238 #3265. Credit to their authors; see each pull request on skuza-oss/vodka.
+- **58 open VODKA pull requests applied** (memory and CPU work that fits onto v0.7.6 without touching the shader cache): #2002 #2006 #2034 #2037 #2043 #2044 #2048 #2057 #2069 #2115 #2125 #2143 #2149 #2274 #2298 #2412 #2451 #2473 #2552 #2656 #2665 #2701 #2706 #2710 #2712 #2714 #2718 #2725 #2737 #2745 #2757 #2764 #2770 #2779 #2787 #2800 #2806 #2817 #2834 #2844 #2858 #2864 #2866 #2867 #2869 #2871 #2874 #2886 #2946 #2976 #3009 #3020 #3089 #3100 #3132 #3233 #3238 #3265. Credit to their authors; see each pull request on skuza-oss/vodka.
+- **Mirrors work again**: open VODKA pull requests #3271 (a mirror whose temporal weights are unbound shows the current light instead of black) and #3350 (root bindings sent again after a barrier or a write).
 - **`LARP_CARD_RESERVE_MB=<n>`**: the layer leaves this many MB of whatever VRAM budget Windows gives it at that moment, so it starts giving up cache and far texture levels before the card is at the edge. Off unless set. 768 is a starting point on a 16 GB card.
+- **`LARP_COLD_TEXTURES=<seconds>`**: game textures nothing has used for that long move to the PC's memory in the background, from 1 GB under the card's limit on, and come back when something uses them. It stops while the PC has less than 768 MB of memory free. Off unless set; 15 is a starting point. New.
 - **The launcher's updater** looks at this repository's releases instead of VODKA's.
 
-Suggested switches beside it: `LARP_ALLOCATOR_RESETS=600` (VODKA's own, default only under Wine) and leave `LARP_KEPT_MIPS_MB` unset.
+Suggested switches beside it: `LARP_ALLOCATOR_RESETS=600` (VODKA's own, default only under Wine) and leave `LARP_KEPT_MIPS_MB` unset. On a 16 GB card, `LARP_TEX_BLOCK_MB=32` and `LARP_CARD_HEAP_MB=64` (VODKA's own, its sizes for small cards) leave less memory unused inside its heaps.
 
 Experimental and lightly tested. Shader and pipeline caches from VODKA v0.7.2 to v0.7.6 are reused as they are. Same license as VODKA (GPL-3.0).
 
