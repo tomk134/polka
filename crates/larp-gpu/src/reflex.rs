@@ -150,9 +150,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        return if wanted != Mode::Off as u8 {
+    let (wanted, paused) = effective_now();
+    if paused {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
@@ -191,24 +191,24 @@ enum Backend {
 ///   mismatched DXGI present counts (#224).
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
-fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        if wanted != Mode::Off as u8 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::info!(
-                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
-                );
-            }
-        }
-        return Mode::Off as u8;
-    }
-    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
-        Mode::On as u8
+fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) {
+    if reserved && !force {
+        (Mode::Off as u8, true)
+    } else if wanted == Mode::Off as u8 && dlss {
+        (Mode::On as u8, false)
     } else {
-        wanted
+        (wanted, false)
     }
+}
+
+fn effective_now() -> (u8, bool) {
+    let wanted = WANTED.load(Relaxed);
+    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(),
+        wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted())
+}
+
+fn wanted_now() -> u8 {
+    effective_now().0
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -344,7 +344,7 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("Reflex requires an NVIDIA adapter".to_owned());
     }
     let query = interface()?;
@@ -435,6 +435,53 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+/// Ticks the driver let begin early, held to an even step ([`even_tick`]), since the last line.
+static EVENED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether [`even_tick`] holds early ticks: unless `LARP_REFLEX_EVEN` is 0, off, false or no.
+fn even_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REFLEX_EVEN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// After the driver's sleep, with no frames generated: a tick that would begin sooner after the
+/// one before than 92 % of the usual step waits until then. The driver ends its sleep where it
+/// expects the card to be free, a little early at one tick and late at the next, and the title
+/// moves the world by the time between its ticks: uneven ticks show as uneven motion on frames
+/// the card finishes at an even pace. Frame generation paces its own pictures and is left alone.
+/// The usual step follows the ticks (a quarter of the way at each), so a card that gets faster
+/// is followed within some ticks; a step of a quarter second or more (a loading screen, a
+/// hitch) starts it anew.
+fn even_tick() {
+    static STEP: Mutex<(Option<Instant>, f64)> = Mutex::new((None, 0.0));
+    let mut step = STEP.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut now = Instant::now();
+    if let Some(last) = step.0 {
+        let mut dt = now.duration_since(last).as_secs_f64();
+        if dt >= 0.25 {
+            step.1 = 0.0;
+        } else {
+            let usual = step.1;
+            let least = usual * 0.92;
+            if usual > 0.0 && dt < least && even_on() && crate::dlssfg::generated_each() == 0 {
+                let until = last + std::time::Duration::from_secs_f64(least);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                now = Instant::now();
+                dt = now.duration_since(last).as_secs_f64();
+                EVENED.fetch_add(1, Relaxed);
+            }
+            step.1 = if usual > 0.0 { usual + (dt - usual) * 0.25 } else { dt };
+        }
+    }
+    step.0 = Some(now);
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -458,6 +505,7 @@ pub fn tick_begin() {
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
+    even_tick();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -549,8 +597,9 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     tracing::debug!(
-        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
+        "Reflex since the last line: {} sleeps before a game tick ({} early ticks held to an even step), {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
+        EVENED.swap(0, Relaxed),
         slept as f64 / 1e3 / sleeps.max(1) as f64,
         LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
         OF_A_TICK.swap(0, Relaxed),
@@ -559,4 +608,22 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_applies_latest_request_and_keeps_streamline_promotion() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(effective(wanted, true, false, false), (Mode::Off as u8, true));
+            assert_eq!(effective(wanted, true, true, false), (wanted, false));
+            for force in [false, true] {
+                assert_eq!(effective(wanted, false, force, false), (wanted, false));
+                assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
+            }
+        }
+    }
 }

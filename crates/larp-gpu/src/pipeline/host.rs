@@ -8,8 +8,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use larp_shader::emit::host::PipelineDesc;
@@ -97,84 +97,6 @@ impl Default for GraphicsState {
             },
             described: OnceLock::new(),
         }
-    }
-}
-
-/// Recent live stream states per creation thread, most recent first.
-/// Keep a few strong references even if replay already supplied the
-/// pending pipeline and the live creation drops its state immediately.
-const RECENT_STATES: usize = 8;
-
-impl GraphicsState {
-    pub(super) fn share_stream(self) -> Arc<Self> {
-        thread_local! {
-            static RECENT: std::cell::RefCell<Vec<Arc<GraphicsState>>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        // Bound the variable part of the retained states as well. Larger
-        // layouts still go through normal pipeline creation.
-        if self.inputs.len() > 32 || self.names.iter().any(|name| name.as_bytes().len() > 64) {
-            return Arc::new(self);
-        }
-        RECENT.with_borrow_mut(|recent| {
-            if let Some(i) = recent.iter().position(|state| self.same_state(state)) {
-                recent[..=i].rotate_right(1);
-                return Arc::clone(&recent[0]);
-            }
-            let state = Arc::new(self);
-            if recent.len() == RECENT_STATES {
-                recent.pop();
-            }
-            recent.insert(0, Arc::clone(&state));
-            state
-        })
-    }
-
-    fn same_state(&self, other: &Self) -> bool {
-        // Compare decoded fields, ignoring padding and the addresses of
-        // owned names. Preserve the float bits, including signed zero.
-        let raster = |r: D3D12_RASTERIZER_DESC| {
-            (
-                r.DepthBiasClamp.to_bits(),
-                r.SlopeScaledDepthBias.to_bits(),
-                D3D12_RASTERIZER_DESC {
-                    DepthBiasClamp: 0.0,
-                    SlopeScaledDepthBias: 0.0,
-                    ..r
-                },
-            )
-        };
-        let input = |e: &D3D12_INPUT_ELEMENT_DESC| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR::null(),
-            ..*e
-        };
-        let Self {
-            blend,
-            sample_mask,
-            rasterizer,
-            depth,
-            depth_bounds,
-            inputs,
-            names,
-            strip_cut,
-            topology,
-            targets,
-            depth_format,
-            samples,
-            described: _,
-        } = self;
-        *sample_mask == other.sample_mask
-            && *topology == other.topology
-            && *targets == other.targets
-            && *depth_format == other.depth_format
-            && *samples == other.samples
-            && *strip_cut == other.strip_cut
-            && *depth_bounds == other.depth_bounds
-            && *depth == other.depth
-            && raster(*rasterizer) == raster(other.rasterizer)
-            && *blend == other.blend
-            && *names == other.names
-            && inputs.iter().map(input).eq(other.inputs.iter().map(input))
     }
 }
 
@@ -424,40 +346,6 @@ impl GraphicsState {
             self.targets,
             self.depth_format.0,
             self.samples
-        )
-    }
-
-    /// Only diagnostics builds use this text for draw notes and occlusion query reports.
-    /// Pipeline keys and blob names still use the full description in every build.
-    fn draw_state(&self, depth_bounds: bool) -> String {
-        if !cfg!(feature = "diagnostics") {
-            return String::new();
-        }
-        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend.RenderTarget[0]);
-        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-            format!(
-                "fail {} depth-fail {} pass {} func {}",
-                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-            )
-        };
-        let bounds = if depth_bounds { " bounds true" } else { "" };
-        format!(
-            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-            d.DepthEnable.as_bool(),
-            d.DepthWriteMask.0,
-            d.DepthFunc.0,
-            d.StencilEnable.as_bool(),
-            d.StencilReadMask,
-            d.StencilWriteMask,
-            face(&d.FrontFace),
-            face(&d.BackFace),
-            r.CullMode.0,
-            r.FrontCounterClockwise.as_bool(),
-            b.BlendEnable.as_bool(),
-            b.SrcBlend.0,
-            b.DestBlend.0,
-            b.BlendOp.0,
-            b.RenderTargetWriteMask
         )
     }
 
@@ -766,6 +654,9 @@ pub(crate) fn table_srv_range_flags(
 pub(crate) struct Plan {
     /// Per-pipeline companion for the mirror PS; never in the shared plan.
     pub(crate) mirror_current: Option<ID3D12PipelineState>,
+    /// Derived from the finished stage, shared by pipelines using this
+    /// translation. Root parameter numbers vary, title table slots do not.
+    promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -894,6 +785,7 @@ impl Plan {
             .collect();
         Plan {
             mirror_current: None,
+            promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -910,7 +802,33 @@ impl Plan {
     }
 }
 
+pub(crate) fn promoted_slots(
+    srvs: &[(u8, u8, u32, u32, u32)],
+    table_srvs: &[(u8, u8, u32, u8, u32)],
+    bundle: Option<&BundlePlan>,
+    cbvs: &[(u8, u32, u32)],
+) -> Option<smallvec::SmallVec<[u8; 4]>> {
+    let mut slots = smallvec::SmallVec::new();
+    for slot in srvs.iter().map(|v| v.1)
+        .chain(table_srvs.iter().map(|v| v.1))
+        .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| v.2)))
+        .chain(cbvs.iter().map(|v| v.0))
+    {
+        if !slots.contains(&slot) {
+            if slots.len() == crate::draw::PROMOTED_STAGE_MAX_TABLES {
+                return None;
+            }
+            slots.push(slot);
+        }
+    }
+    Some(slots)
+}
+
 impl Stage {
+    pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
+        self.plan.promoted_slots.get()?.as_deref()
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.lean {
             self.shader.unpromoted_translated(self.quad)
@@ -934,88 +852,15 @@ pub(crate) struct BindTrace {
     first: AtomicU8,
 }
 
-/// Serializes the first `SetPipelineState` of each host PSO across threads
-/// (#2624, #911).
-///
-/// With deferred lists several translation threads can bind the same new PSO
-/// at the same moment. On NVIDIA drivers (seen on 621.24 and 621.47, RTX 3080
-/// to RTX 5050) two such first binds have faulted together on one driver
-/// object: `nvwgf2umx.dll` reads `0x444` from a null pointer, or the driver
-/// fast-fails (0xC0000409) a moment later. D3D12 allows the overlap; the
-/// driver presumably finishes per-PSO work on its first bind and does not
-/// guard that against a second thread. One thread now binds
-/// first while the others for that PSO wait; every later bind skips the lock
-/// after a single acquire load. The locks are striped by PSO address so first
-/// binds of different PSOs mostly still run in parallel.
-/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off.
-#[derive(Default)]
-pub(crate) struct FirstBind(AtomicBool);
-
-/// Lock stripes for [`FirstBind`]: a power of two.
-const FIRST_BIND_STRIPES: usize = 64;
-
-static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
-    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
-
-fn first_bind_lock_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
-}
-
-/// On unless the variable is `0`, `off`, `false` or `no`.
-fn parse_first_bind_lock(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
-    })
-}
-
-/// The stripe for the object at `key`: its low bits are alignment, so mix
-/// the address before taking the stripe.
-fn first_bind_stripe(key: usize) -> usize {
-    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
-}
-
-impl FirstBind {
-    /// Runs `bind` for the object at `key`: under its stripe's lock until a
-    /// first bind of it has returned, then without any lock.
-    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        // Acquire: whatever the finished first bind did happens before ours.
-        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
-            return bind();
-        }
-        self.run_locked(key, bind)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        // `SetPipelineState` returns nothing and does not call back into the
-        // layer, so a poisoned stripe guards nothing broken.
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
-        let result = bind();
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-        result
-    }
-
-    #[cfg(test)]
-    fn done(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
 fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
     raw.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
 impl BindTrace {
-    fn threshold_us() -> u64 {
-        static US: OnceLock<u64> = OnceLock::new();
-        *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()))
-    }
-
     fn new(blob: String) -> Option<Box<Self>> {
-        Self::with_threshold(blob, Self::threshold_us())
+        static US: OnceLock<u64> = OnceLock::new();
+        let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
+        Self::with_threshold(blob, us)
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1054,10 +899,9 @@ impl BindTrace {
     }
 }
 
-pub(crate) struct HostPipeline {
+/// Device objects and binding locations produced by the root/PSO builder.
+pub(crate) struct BuiltPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
-    /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
-    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1098,6 +942,105 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
 }
 
+/// Runtime metadata belongs to the finished pipeline. The same translation
+/// (and its Plan) can occur at different root offsets and with a different
+/// data volatility depending on the other stage.
+pub(crate) struct HostPipeline {
+    built: BuiltPipeline,
+    pub(crate) static_data_params: u64,
+    pub(crate) rtas_params: u64,
+}
+
+impl std::ops::Deref for HostPipeline {
+    type Target = BuiltPipeline;
+
+    fn deref(&self) -> &BuiltPipeline {
+        &self.built
+    }
+}
+
+impl std::ops::DerefMut for HostPipeline {
+    fn deref_mut(&mut self) -> &mut BuiltPipeline {
+        &mut self.built
+    }
+}
+
+#[derive(Default)]
+struct ParamMasks {
+    data: u64,
+    rtas: u64,
+}
+
+impl ParamMasks {
+    fn mark(&mut self, param: u32, rtas: bool) {
+        // The builder rejects layouts over 64 DWORDs. Do not wrap an
+        // invalid index onto an unrelated low parameter in any build.
+        let Some(bit) = 1u64.checked_shl(param) else { return };
+        self.data |= bit;
+        if rtas {
+            self.rtas |= bit;
+        }
+    }
+
+    fn srv(&mut self, param: u32, slot: u8, stores: bool) {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
+        // SLOT_TABLES is a read-only scratch table even in a writing
+        // pipeline. System root descriptors are always data-volatile.
+        let rtas = sites::is_rtas_slot(slot);
+        if slot == SLOT_TABLES || rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
+            self.mark(param, rtas);
+        }
+    }
+
+    fn table(&mut self, param: u32, kind: D3D12_DESCRIPTOR_RANGE_TYPE, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) {
+        // In RS 1.1 descriptor volatility is independent of data volatility.
+        // SRV/CBV data is static while set by default, UAV data is volatile.
+        let static_data = match kind {
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV | D3D12_DESCRIPTOR_RANGE_TYPE_CBV => {
+                flags & D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE == D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            D3D12_DESCRIPTOR_RANGE_TYPE_UAV => {
+                let explicit = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                flags & explicit != D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            _ => false,
+        };
+        if static_data {
+            self.mark(param, false);
+        }
+    }
+}
+
+fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
+    let stores = stages.iter().any(|s| s.translated().stores);
+    let mut masks = ParamMasks::default();
+    for s in stages {
+        // Both ordinary and promoted CBVs are static. Constants, sampler
+        // tables and all current root and promoted UAVs carry no static data.
+        for &(_, param) in &s.root_cbvs {
+            masks.mark(param, false);
+        }
+        for &(_, _, param) in &s.promoted_cbvs {
+            masks.mark(param, false);
+        }
+        for &(slot, param) in &s.root_srvs {
+            masks.srv(param, slot, stores);
+        }
+        for &(idx, _, _, _, param) in &s.promoted_srvs {
+            masks.srv(param, larp_shader::emit::PROMOTED_SRV_BASE + idx, stores);
+        }
+        for &(_, _, _, shape, param) in &s.promoted_table_srvs {
+            masks.table(param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, table_srv_range_flags([shape], stores));
+        }
+        if let Some(bundle) = &s.promoted_bundle {
+            let flags = table_srv_range_flags(bundle.entries.iter().map(|e| e.4), stores);
+            masks.table(bundle.param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, flags);
+        }
+    }
+    (masks.data, masks.rtas)
+}
+
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
 /// with promoted bindings across GPU vendors (#2206, #2436, #2516). Select
 /// the unpromoted translation before building both the binding plan and the
@@ -1108,42 +1051,47 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
-/// Keep each one-range table's parameter index until both arrays stop growing.
-/// Eight ranges fit inline. Larger signatures can spill without leaving stale
-/// pointers in earlier parameters.
-#[derive(Default)]
-struct RootParameters {
-    params: Vec<D3D12_ROOT_PARAMETER1>,
-    ranges: smallvec::SmallVec<[(usize, D3D12_DESCRIPTOR_RANGE1); 8]>,
+/// #2810: enumerate complete stage translations in a fixed order. Each
+/// retry rebuilds the root layout and PSO from the original shader pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LeanStages {
+    None,
+    Vertex,
+    Pixel,
+    All,
 }
 
-impl RootParameters {
-    fn len(&self) -> usize {
-        self.params.len()
+impl LeanStages {
+    fn of(self, i: usize) -> bool {
+        matches!((self, i), (Self::All, _) | (Self::Vertex, 0) | (Self::Pixel, 1))
     }
 
-    fn push(&mut self, param: D3D12_ROOT_PARAMETER1) {
-        self.params.push(param);
-    }
-
-    fn push_table(&mut self, visibility: D3D12_SHADER_VISIBILITY, range: D3D12_DESCRIPTOR_RANGE1) {
-        self.ranges.push((self.params.len(), range));
-        self.params.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            ShaderVisibility: visibility,
-            ..Default::default()
-        });
-    }
-
-    /// Borrow the backing storage through root key lookup and serialization.
-    fn finish(&mut self) -> &[D3D12_ROOT_PARAMETER1] {
-        for (index, range) in &self.ranges {
-            self.params[*index].Anonymous.DescriptorTable = D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: range,
-            };
+    fn retry(
+        self,
+        cost: u32,
+        guarded: bool,
+        pair: bool,
+        promoted: &[bool],
+        available: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        if !guarded || cost <= larp_shader::emit::ROOT_SIGNATURE_DWORDS || !promoted.contains(&true) {
+            return None;
         }
-        &self.params
+        // Mesh signatures link together. Compute and single-stage pipelines
+        // keep the same one-step fallback as before.
+        if !pair {
+            return (self == Self::None).then_some(Self::All);
+        }
+        debug_assert_eq!(promoted.len(), 2);
+        [Self::Vertex, Self::Pixel, Self::All].into_iter().find(|&candidate| {
+            candidate > self && promoted.iter().enumerate().all(|(i, &has)| {
+                !candidate.of(i) || (has && available(i))
+            })
+        })
+    }
+
+    fn can_fallback(self, fallback: bool, index: usize, quad: bool, replaced: bool) -> bool {
+        !fallback && !self.of(index) && !quad && replaced
     }
 }
 
@@ -1154,7 +1102,7 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -1169,25 +1117,47 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = sun_tile_lean_compute_guard(shaders);
-        if lean {
+        let guarded = sun_tile_lean_compute_guard(shaders);
+        if guarded {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, lean)
+        let lean = if guarded { LeanStages::All } else { LeanStages::None };
+        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
+        // Derive bind-only metadata after all root-budget and fallback retries.
+        for stage in &built.stages {
+            stage.plan.promoted_slots.get_or_init(|| {
+                promoted_slots(
+                    &stage.promoted_srvs,
+                    &stage.promoted_table_srvs,
+                    stage.promoted_bundle.as_ref(),
+                    &stage.promoted_cbvs,
+                )
+            });
+        }
+        let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
+        Some(HostPipeline { built, static_data_params, rtas_params })
     }
+}
 
+// Keep the cache-pinned builder independent of the runtime binding metadata.
+use super::{blobs, quad_mask_stage, samplers};
+mod builder {
+use super::*;
+use super::BuiltPipeline as HostPipeline;
+
+impl HostPipeline {
     /// With `fallback`, replaced stages run their translation instead; with
-    /// `lean`, every stage including a quad mask variant runs its translation with
-    /// nothing promoted.
-    fn build(
+    /// `lean`, the stages it names (a quad mask variant included) run their
+    /// translation with nothing promoted.
+    pub(super) fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         fallback: bool,
-        lean: bool,
+        lean: LeanStages,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1245,23 +1215,25 @@ impl HostPipeline {
                 s.translated()
             }
         }
-        let can_fallback = !fallback
-            && !lean
-            && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback, lean)?;
+        let mut can_fallback = false;
+        for (i, &(s, _, masked)) in stages.iter().enumerate() {
+            let selected = translation(s, masked, fallback, lean.of(i))?;
+            can_fallback |= lean.can_fallback(fallback, i, masked, selected.replaced);
         }
-        let mut dxils: Vec<Option<Arc<[u8]>>> =
-            stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
+        let mut dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, _, quad))| s.dxil_bytes_for(quad, fallback, lean.of(i)))
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
-            let original = translation(ms, false, fallback, lean)?;
+            let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
-                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean,
+                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0),
                 );
                 match linked {
                     Ok(None) => {}
@@ -1272,9 +1244,9 @@ impl HostPipeline {
                         }
                         dxils[0] = Some(Arc::from(bytes));
                         let (ps, _, masked) = stages[1];
-                        let pixel = translation(ps, masked, fallback, lean)?;
+                        let pixel = translation(ps, masked, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean)
+                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
                             if compact != pixel.host {
@@ -1296,7 +1268,8 @@ impl HostPipeline {
         let host = host()?;
         let any_stage_stores = stages
             .iter()
-            .any(|&(s, _, quad)| translation(s, quad, fallback, lean).is_none_or(|t| t.stores));
+            .enumerate()
+            .any(|(i, &(s, _, quad))| translation(s, quad, fallback, lean.of(i)).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1311,23 +1284,27 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback, lean).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().enumerate().all(|(i, &(s, _, q))| {
+                    translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
 
         // The root signature the translated shaders' bindings define.
-        let mut params = RootParameters::default();
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        // The ranges table parameters point at, alive until the root
+        // signature is made.
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback, lean)?;
+        for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
+            let stage_lean = lean.of(i);
+            let translated = translation(shader, quad, fallback, stage_lean)?;
             let t = &translated.host;
             let stage_fallback =
-                fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
+                fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1344,11 +1321,11 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback
-                    && !lean
+                    && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,
-                lean,
+                lean: stage_lean,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -1415,7 +1392,7 @@ impl HostPipeline {
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
-                        let range = D3D12_DESCRIPTOR_RANGE1 {
+                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -1426,9 +1403,19 @@ impl HostPipeline {
                             RegisterSpace: ROOT_CBV_SPACE,
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
-                        };
+                        }));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                         out.push((slot, params.len() as u32));
-                        params.push_table(visibility, range);
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                    NumDescriptorRanges: 1,
+                                    pDescriptorRanges: range,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
                         continue;
                     }
                     if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
@@ -1507,14 +1494,15 @@ impl HostPipeline {
             let (own_tables, bundled) = t.table_srv_split();
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
                 let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(t_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: range_flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 let shift_idx = if encoded_shape == 11 {
                     15u8.saturating_sub(t_reg)
                 } else {
@@ -1523,18 +1511,28 @@ impl HostPipeline {
                 stage
                     .promoted_table_srvs
                     .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The bundle: one range over the registers of its views.
             if let Some((first_reg, count)) = t.bundle_range() {
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: table_srv_range_flags(bundled.iter().map(|e| e.3), any_stage_stores),
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_bundle = Some(BundlePlan {
                     param: params.len() as u32,
                     count,
@@ -1550,20 +1548,39 @@ impl HostPipeline {
                         })
                         .collect(),
                 });
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The promoted sampler tables: volatile descriptors in the host sampler heap.
             for &(s_reg, table_slot, first, count) in &t.promoted_samplers {
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(s_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_samplers.push((table_slot, first, count, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The promoted table UAVs (textures, typed buffers, and raw buffers).
             if t.promoted_table_uavs.len() == 1 {
@@ -1574,14 +1591,15 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(u_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 let shift_idx = if (encoded_shape & 0x3F) == 11 {
                     15u8.saturating_sub(t.raw_uav_shift_base).saturating_sub(u_reg)
                 } else {
@@ -1590,7 +1608,16 @@ impl HostPipeline {
                 stage
                     .promoted_table_uavs
                     .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             } else if t.promoted_table_uavs.len() >= 2 {
                 let first_u = t.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
                 let last_u = t.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
@@ -1605,14 +1632,15 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_u),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_uav_bundle = Some(BundlePlan {
                     param: params.len() as u32,
                     count,
@@ -1629,7 +1657,16 @@ impl HostPipeline {
                         })
                         .collect(),
                 });
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1656,7 +1693,7 @@ impl HostPipeline {
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
             && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean) else {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean.of(0)) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -1665,28 +1702,31 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
-        let params = params.finish();
-        let root_dwords = root_param_dwords(params);
-        let can_reduce = !lean && bound.iter().any(|stage| stage.translated().host.has_promotions());
-        if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS
-            && can_reduce
-            && larp_shader::emit::root_budget_guard()
-        {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    ?shaders,
-                    root_dwords,
-                    "host root signature: its stages' parameters pass 64 DWORDs with promoted bindings, the pipeline \
-                     is made from the translations without them (said once)"
-                );
-            }
-            return Self::build(shaders, g, quad, fallback, true);
-        }
+        let root_dwords = root_param_dwords(&params);
+        let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+            if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
+                let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();
+                let promoted: Vec<_> = stages.iter().map(|&(s, _, masked)| {
+                    translation(s, masked, fallback, false).is_some_and(|t| t.host.has_promotions())
+                }).collect();
+                if let Some(next) = lean.retry(root_dwords, true, pair, &promoted, |i| {
+                    let (s, _, masked) = stages[i];
+                    s.dxil_bytes_for(masked, fallback, true).is_some()
+                }) {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(?shaders, root_dwords, ?next, "host root signature: retrying over-budget layout");
+                    });
+                    return Self::build(shaders, g, quad, fallback, next);
+                }
+                if pair && can_fallback {
+                    return Self::build(shaders, g, quad, true, LeanStages::None);
+                }
+            }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
-        let (root, root_blob) = match root_signature(&host.device, params, &samplers, flags) {
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
@@ -1694,7 +1734,7 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true, lean);
+                return Self::build(shaders, g, quad, true, LeanStages::None);
             }
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(
@@ -1705,7 +1745,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, true);
+                return Self::build(shaders, g, quad, fallback, LeanStages::All);
             }
             Err(e) => {
                 tracing::warn!(
@@ -1713,7 +1753,7 @@ impl HostPipeline {
                     ?shaders,
                     root_dwords,
                     quad,
-                    lean,
+                    ?lean,
                     samplers = samplers.len(),
                     "host root signature: refused"
                 );
@@ -1729,10 +1769,10 @@ impl HostPipeline {
             host.log_messages();
             if can_fallback {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: retrying without shader replacements");
-                Self::build(shaders, g, quad, true, lean)
+                Self::build(shaders, g, quad, true, LeanStages::None)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, true)
+                Self::build(shaders, g, quad, fallback, LeanStages::All)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -1793,7 +1833,6 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
-                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1842,7 +1881,7 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let hash = super::blobs::digest(
+            let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
@@ -1851,19 +1890,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let name = hash.to_hex()[..32].to_owned();
-            let create = || mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
-            // Only the immutable native state can be shared. Retain the stages,
-            // bindings and title-side identity of every pipeline below.
-            let made = if g.targets.NumRenderTargets == 0 && !quad
-                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
-                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
-            {
-                super::blobs::shadow_pipeline(&name, (root.as_raw() as usize, hash), create)
-            } else {
-                create()
-            };
-            let pso = match made {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -1873,7 +1900,6 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
-                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -2022,7 +2048,7 @@ impl HostPipeline {
         if !depth_bounds && desc.NumRenderTargets == 1
             && desc.RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT
             && let Some(ps) = bound.last_mut()
-            && let Some(bytes) = super::mirror::bytecode(ps)
+            && let Some(bytes) = crate::pipeline::mirror::bytecode(ps)
         {
             desc.PS = D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
@@ -2034,7 +2060,6 @@ impl HostPipeline {
             };
             match current {
                 Ok(current) => {
-                    tracing::info!("mirror: the temporal pass was found, its current-light companion made (#3271)");
                     // The normal plan is shared by a shader across PSOs. Only
                     // this pipeline gets a private copy with its companion PSO.
                     ps.plan = Arc::new(Plan {
@@ -2050,7 +2075,6 @@ impl HostPipeline {
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
-            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             pso,
@@ -2074,9 +2098,38 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: g.draw_state(depth_bounds),
+            state: {
+                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                    format!(
+                        "fail {} depth-fail {} pass {} func {}",
+                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                    )
+                };
+                let bounds = if depth_bounds { " bounds true" } else { "" };
+                format!(
+                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                    d.DepthEnable.as_bool(),
+                    d.DepthWriteMask.0,
+                    d.DepthFunc.0,
+                    d.StencilEnable.as_bool(),
+                    d.StencilReadMask,
+                    d.StencilWriteMask,
+                    face(&d.FrontFace),
+                    face(&d.BackFace),
+                    r.CullMode.0,
+                    r.FrontCounterClockwise.as_bool(),
+                    b.BlendEnable.as_bool(),
+                    b.SrcBlend.0,
+                    b.DestBlend.0,
+                    b.BlendOp.0,
+                    b.RenderTargetWriteMask
+                )
+            },
         })
     }
+}
+
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a
@@ -2521,6 +2574,112 @@ mod tests {
         })
     }
 
+    fn binding_stage(stores: bool) -> Stage {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
+        let shader = guard_shader("pixel", "0000000000000000");
+        let translated = Translated {
+            host: larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Ps,
+                dxil: vec![],
+                user_data: vec![],
+                samplers: vec![],
+                static_samplers: vec![],
+                root_cbvs: vec![],
+                root_srvs: vec![],
+                root_uavs: vec![],
+                root_indexed_views: vec![],
+                half_views: vec![],
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: vec![],
+                slot_views: vec![],
+                promoted_cbvs: vec![],
+                promoted_srvs: vec![],
+                promoted_table_srvs: vec![],
+                promoted_bundle: 0,
+                promoted_samplers: vec![],
+                promoted_table_uavs: vec![],
+                raw_uav_shift_base: 0,
+                packed_shifts: false,
+            },
+            used: vec![],
+            stores,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            dxil: Default::default(),
+            plan: OnceLock::new(),
+        };
+        let plan = translated.plan();
+        assert!(shader.translated.set(Some(translated)).is_ok());
+        Stage {
+            shader,
+            user_data: Some((0, 8)),
+            root_cbvs: vec![(1, 1)],
+            promoted_cbvs: vec![(2, 0, 2)],
+            root_srvs: vec![
+                (3, 3), (SLOT_RTAS, 4), (SLOT_TABLES, 5),
+                (SLOT_SHIFTS, 6), (SLOT_STRIDES, 7), (SLOT_MEMORY, 8),
+            ],
+            promoted_srvs: vec![(0, 0, 0, 4, 9)],
+            promoted_table_srvs: vec![(0, 0, 0, 11, 10)],
+            promoted_bundle: Some(BundlePlan { param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
+            root_uavs: vec![(1, 12)],
+            promoted_table_uavs: vec![(0, 0, 0, 11, 13)],
+            promoted_uav_bundle: Some(BundlePlan { param: 14, count: 2, entries: vec![] }),
+            promoted_samplers: vec![(0, 0, 1, 15)],
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            lean: false,
+            plan,
+        }
+    }
+
+    #[test]
+    fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
+        let read = binding_stage(false);
+        let always = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5);
+        let read_only = (1 << 3) | (1 << 9) | (1 << 10) | (1 << 11);
+        assert_eq!(derive_static_param_masks(&[]), (0, 0));
+        assert_eq!(derive_static_param_masks(std::slice::from_ref(&read)), (always | read_only, 1 << 4));
+        let mut writer = binding_stage(true);
+        writer.root_srvs = vec![(larp_shader::emit::sites::SLOT_RTAS + 1, 16)];
+        assert_eq!(derive_static_param_masks(&[read, writer]), (always | (1 << 16), (1 << 4) | (1 << 16)));
+    }
+
+    #[test]
+    fn static_param_masks_cover_rs11_range_defaults_and_explicit_flags() {
+        let mut masks = ParamMasks::default();
+        for kind in [D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_CBV] {
+            masks.table(0, kind, D3D12_DESCRIPTOR_RANGE_FLAG_NONE);
+            masks.table(1, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+            masks.table(2, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+            masks.table(3, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+            masks.table(4, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC);
+            assert_eq!(masks.data, 0b11011);
+            masks = ParamMasks::default();
+        }
+        let uav = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        masks.table(0, uav, D3D12_DESCRIPTOR_RANGE_FLAG_NONE);
+        masks.table(1, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+        masks.table(2, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC);
+        masks.table(3, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+        masks.table(4, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+        assert_eq!((masks.data, masks.rtas), (0b01100, 0));
+    }
+
+    #[test]
+    fn static_param_masks_never_wrap_oversized_root_indices() {
+        let mut masks = ParamMasks::default();
+        masks.mark(63, true);
+        masks.mark(64, true);
+        masks.mark(u32::MAX, false);
+        assert_eq!((masks.data, masks.rtas), (1 << 63, 1 << 63));
+    }
+
     #[test]
     fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
@@ -2531,6 +2690,11 @@ mod tests {
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
+        assert!(!sun_tile_lean_compute_guard(&[]));
+        assert!(!sun_tile_lean_compute_guard(&[
+            guard_shader("compute", "2f03a2df10503cef"),
+            guard_shader("compute", "9991e29feaa26e3e"),
+        ]));
         let other = [guard_shader("compute", "2f03a2df10503cee")];
         assert!(!sun_tile_lean_compute_guard(&other));
         for stage in ["vertex", "pixel", "mesh"] {
@@ -2541,34 +2705,74 @@ mod tests {
     }
 
     #[test]
+    fn root_budget_checks_cost_availability_and_replacements() {
+        use LeanStages::{All, None as Normal, Pixel, Vertex};
+        for cost in [63, 64, 65, 66] {
+            for guard in [false, true] {
+                let choose = |available: [bool; 2]| {
+                    Normal.retry(cost, guard, true, &[true, true], |i| available[i])
+                };
+                let over = guard && cost > 64;
+                assert_eq!(choose([true, true]), over.then_some(Vertex));
+                assert_eq!(choose([false, true]), over.then_some(Pixel));
+                assert_eq!(choose([false, false]), None);
+            }
+        }
+        assert_eq!(Pixel.retry(66, true, true, &[true, true], |i| i == 1), None);
+        assert_eq!(Normal.retry(66, true, false, &[true], |_| true), Some(All));
+        assert!(Vertex.can_fallback(false, 1, false, true));
+        assert!(!Vertex.can_fallback(false, 1, true, true));
+        assert!(!Vertex.can_fallback(true, 1, false, true));
+        assert!(!Pixel.can_fallback(false, 1, false, true));
+        assert!(!All.can_fallback(false, 0, false, true));
+    }
+
+    /// The retry chain `build` follows through `LeanStages::retry`, with
+    /// `dwords` standing in for the root signature each build would make.
+    fn root_budget_chain(promoted: &[bool], mesh: bool, dwords: impl Fn(LeanStages) -> u32) -> Vec<LeanStages> {
+        let mut lean = LeanStages::None;
+        let mut tried = vec![lean];
+        while let Some(next) =
+            lean.retry(dwords(lean), true, !mesh, promoted, |_| true)
+        {
+            assert!(tried.len() < 8, "root budget retries must end: {tried:?}");
+            lean = next;
+            tried.push(lean);
+        }
+        tried
+    }
+
+    #[test]
+    fn root_budget_retry_stops_at_the_first_stage_set_that_fits() {
+        let max = larp_shader::emit::ROOT_SIGNATURE_DWORDS;
+        let (none, vs, ps, all) = (LeanStages::None, LeanStages::Vertex, LeanStages::Pixel, LeanStages::All);
+        // Each lean stage saves 2 DWORDs; the pipeline starts 2 over.
+        let cost = |l: LeanStages| max + 2 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        // #2674: a mixed pipeline (only the vertex stage lean) is what fits.
+        assert_eq!(root_budget_chain(&[true, true], false, cost), [none, vs]);
+        // Losing the vertex stage's promotions is not enough: then the pixel's alone.
+        let pixel_heavy = |l: LeanStages| max + 3 - (l.of(0) as u32) - 4 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, pixel_heavy), [none, vs, ps]);
+        // Neither alone fits: every stage.
+        let both = |l: LeanStages| max + 3 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, both), [none, vs, ps, all]);
+        // Still over with everything lean: no further retry.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max + 9), [none, vs, ps, all]);
+        // Only the pixel stage has promotions: it alone, nothing left after it.
+        // Mesh pipelines: every stage at once, as before.
+        assert_eq!(root_budget_chain(&[false, true], false, |_| max + 9), [none, ps]);
+        assert_eq!(root_budget_chain(&[true, true], true, |_| max + 9), [none, all]);
+        // Within budget, or nothing promoted: built as is.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max), [none]);
+        assert_eq!(root_budget_chain(&[false, false], false, |_| max + 9), [none]);
+    }
+
+    #[test]
     fn invalid_pso_can_retry_only_while_promotions_remain() {
         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
-    }
-
-    #[test]
-    fn draw_state_text_is_only_kept_for_diagnostics() {
-        let mut g = GraphicsState::default();
-        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
-        g.depth.StencilWriteMask = 0x3f;
-        for bounds in [false, true] {
-            let state = g.draw_state(bounds);
-            if cfg!(feature = "diagnostics") {
-                let suffix = if bounds { " bounds true" } else { "" };
-                assert_eq!(
-                    state,
-                    format!(
-                        "depth true write 1 func 2{suffix}; stencil false read 0xff write 0x3f \
-                         front [fail 1 depth-fail 1 pass 1 func 8] back [fail 1 depth-fail 1 pass 3 func 8]; \
-                         cull 3 front-ccw false; blend false src 2 dst 1 op 1 mask 0xf"
-                    )
-                );
-            } else {
-                assert_eq!(state.capacity(), 0);
-            }
-        }
     }
 
     // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
@@ -2641,54 +2845,6 @@ mod tests {
     }
 
     #[test]
-    fn first_bind_lock_is_on_unless_turned_off() {
-        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
-            assert!(parse_first_bind_lock(raw), "{raw:?}");
-        }
-        for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
-            assert!(!parse_first_bind_lock(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn first_bind_stripes_spread_aligned_addresses() {
-        let used: std::collections::HashSet<usize> =
-            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
-        assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
-        assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
-    }
-
-    #[test]
-    fn first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let first = FirstBind::default();
-        let inside = AtomicUsize::new(0);
-        let most = AtomicUsize::new(0);
-        let key = 0x7ff0_1234_5670;
-        let bind = || {
-            let now = inside.fetch_add(1, SeqCst) + 1;
-            most.fetch_max(now, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            inside.fetch_sub(1, SeqCst);
-        };
-        let start = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    first.run(key, bind);
-                });
-            }
-        });
-        assert!(first.done());
-        assert_eq!(most.load(SeqCst), 1, "first binds overlapped");
-        // Once a bind has finished, others run side by side, even while the
-        // stripe is held (here by this thread).
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
-        assert_eq!(first.run(key, || 7), 7);
-    }
-
-    #[test]
     fn pso_bind_trace_requires_a_positive_microsecond_threshold() {
         for raw in [None, Some(""), Some("  "), Some("0"), Some("-1"), Some("1.5"), Some("18446744073709551616")] {
             assert!(BindTrace::with_threshold(String::new(), parse_bind_trace_us(raw)).is_none(), "{raw:?}");
@@ -2745,46 +2901,6 @@ mod tests {
     }
 
     #[test]
-    fn root_tables_keep_their_ranges_across_growth() {
-        for count in [0, 1, 8, 9, 33, 65] {
-            let mut root = RootParameters::default();
-            for i in 0..count {
-                root.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    ..Default::default()
-                });
-                root.push_table(
-                    D3D12_SHADER_VISIBILITY_PIXEL,
-                    D3D12_DESCRIPTOR_RANGE1 {
-                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                        BaseShaderRegister: i * 2,
-                        NumDescriptors: 2,
-                        ..Default::default()
-                    },
-                );
-            }
-            assert_eq!(root.ranges.spilled(), count > 8);
-            assert_eq!(root_param_dwords(root.finish()), count * 3);
-            for (i, pair) in root.params.chunks_exact(2).enumerate() {
-                assert_eq!(pair[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
-                assert_eq!(
-                    pair[1].ParameterType,
-                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
-                );
-                assert_eq!(pair[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
-                // SAFETY: the active arm is a table and root owns its range.
-                let table = unsafe { pair[1].Anonymous.DescriptorTable };
-                assert_eq!(table.NumDescriptorRanges, 1);
-                assert_eq!(
-                    table.pDescriptorRanges,
-                    std::ptr::from_ref(&root.ranges[i].1)
-                );
-                assert_eq!(root.ranges[i].1.BaseShaderRegister, i as u32 * 2);
-            }
-        }
-    }
-
-    #[test]
     fn serialize_mesh_and_shared_sys_srv_root_signature() {
         let range = D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -2794,31 +2910,40 @@ mod tests {
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
             OffsetInDescriptorsFromTableStart: 0,
         };
-        let mut root = RootParameters::default();
-        root.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: USER_DATA_SPACE,
-                    Num32BitValues: 8,
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 8,
+                    },
                 },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
-        });
-        root.push_table(D3D12_SHADER_VISIBILITY_MESH, range);
-        root.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                    ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
-                    RegisterSpace: ROOT_CBV_SPACE,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
                 },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        });
-        let params = root.finish();
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
         let mut flags = root_flags(false, true, true, false, true);
         // The test executable uses the system serializer. Older Windows 10
         // versions support mesh visibility but reject SM 6.6 heap indexing.
@@ -2836,76 +2961,6 @@ mod tests {
             assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
             flags &= !heap_flags;
         }
-        // SAFETY: root owns all the parameters and their ranges.
-        unsafe { serialize_test_root(params, flags) };
-    }
-
-    #[test]
-    fn root_tables_serialize_like_boxed_ranges() {
-        for count in [1, 8, 9, 16] {
-            let mut root = RootParameters::default();
-            let mut ranges = Vec::new();
-            let mut legacy = Vec::new();
-            for i in 0..count {
-                let (kind, flags) = match i % 3 {
-                    0 => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
-                    ),
-                    1 => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                    ),
-                    _ => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-                    ),
-                };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: kind,
-                    NumDescriptors: 1 + i % 4,
-                    BaseShaderRegister: 4 * i,
-                    RegisterSpace: 2,
-                    Flags: flags,
-                    OffsetInDescriptorsFromTableStart: 0,
-                };
-                let visibility = if i % 2 == 0 {
-                    D3D12_SHADER_VISIBILITY_VERTEX
-                } else {
-                    D3D12_SHADER_VISIBILITY_PIXEL
-                };
-                root.push_table(visibility, range);
-                // v0.7.2 gave each range a stable address before pushing its table.
-                ranges.push(Box::new(range));
-                legacy.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: &**ranges.last().unwrap(),
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            let flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-            // SAFETY: ranges and root keep both sets of table pointers live.
-            unsafe {
-                assert_eq!(
-                    serialize_test_root(&legacy, flags),
-                    serialize_test_root(root.finish(), flags),
-                    "{count} tables"
-                );
-            }
-        }
-    }
-
-    /// # Safety
-    /// Each table in `params` must point to live ranges for the duration of the call.
-    unsafe fn serialize_test_root(
-        params: &[D3D12_ROOT_PARAMETER1],
-        flags: D3D12_ROOT_SIGNATURE_FLAGS,
-    ) -> Vec<u8> {
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -2920,15 +2975,10 @@ mod tests {
         };
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
-        // SAFETY: the caller keeps the ranges live and desc borrows params.
-        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) }
-            .unwrap();
-        let blob = blob.unwrap();
-        // SAFETY: serialization returned a live blob.
-        let len = unsafe { blob.GetBufferSize() };
-        assert!(len > 0);
-        // SAFETY: the blob owns its reported bytes until after the copy.
-        unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), len).to_vec() }
+        // SAFETY: live stack description with valid pointers.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+        assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
     }
 
     /// Builds a minimal DXBC container holding the given `(fourcc, data)` parts.
@@ -3096,97 +3146,6 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
-    }
-
-    #[test]
-    fn live_stream_reuses_owned_inputs_and_preserves_the_key_text() {
-        let make = |name: &str, index| {
-            let mut state = GraphicsState::default();
-            push_input(&mut state, name, index, DXGI_FORMAT_R32G32B32_FLOAT, 1, 8);
-            state
-        };
-        let first = make("POSITION", 1).share_stream();
-        let text = first.describe();
-        let another = make("POSITION", 1);
-        assert_ne!(first.inputs[0].SemanticName, another.inputs[0].SemanticName);
-        assert_eq!(text, another.describe_legacy());
-        let again = another.share_stream();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(
-            again.inputs[0].SemanticName.0,
-            again.names[0].as_ptr().cast()
-        );
-        assert!(!Arc::ptr_eq(&first, &make("NORMAL", 1).share_stream()));
-        assert!(!Arc::ptr_eq(&first, &make("POSITION", 2).share_stream()));
-        let many = || {
-            let mut state = GraphicsState::default();
-            for i in 0..33 {
-                push_input(
-                    &mut state,
-                    "POSITION",
-                    i,
-                    DXGI_FORMAT_R32G32B32_FLOAT,
-                    0,
-                    i * 12,
-                );
-            }
-            state.share_stream()
-        };
-        assert!(!Arc::ptr_eq(&many(), &many()));
-        let long = "X".repeat(65);
-        let large = make(&long, 0).share_stream();
-        assert!(!Arc::ptr_eq(&large, &make(&long, 0).share_stream()));
-    }
-
-    #[test]
-    fn live_stream_checks_every_state_field_before_sharing() {
-        let original = GraphicsState::default().share_stream();
-        let check = |change: fn(&mut GraphicsState)| {
-            let mut state = GraphicsState::default();
-            change(&mut state);
-            assert!(!state.same_state(&original));
-            let text = state.describe_legacy();
-            let shared = state.share_stream();
-            assert!(!Arc::ptr_eq(&shared, &original));
-            assert_eq!(shared.describe(), text);
-        };
-        check(|s| s.sample_mask = 0);
-        check(|s| s.blend.RenderTarget[7].RenderTargetWriteMask = 0);
-        check(|s| s.rasterizer.DepthBiasClamp = -0.0);
-        check(|s| s.rasterizer.SlopeScaledDepthBias = -0.0);
-        check(|s| s.rasterizer.DepthBias = 1);
-        check(|s| s.depth.DepthEnable = false.into());
-        check(|s| s.depth_bounds = true);
-        check(|s| s.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
-        check(|s| s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-        check(|s| s.targets.RTFormats[7] = DXGI_FORMAT_R8G8B8A8_UNORM);
-        check(|s| s.depth_format = DXGI_FORMAT_D32_FLOAT);
-        check(|s| s.samples.Quality = 1);
-    }
-
-    #[test]
-    fn live_stream_evicts_old_states_without_invalidating_held_ones() {
-        let state = |mask| {
-            GraphicsState {
-                sample_mask: mask,
-                ..Default::default()
-            }
-            .share_stream()
-        };
-        let held = state(0);
-        let old = Arc::downgrade(&state(1));
-        for mask in 2..RECENT_STATES as u32 {
-            state(mask);
-        }
-        assert!(Arc::ptr_eq(&held, &state(0)));
-        state(RECENT_STATES as u32);
-        assert!(old.upgrade().is_none());
-        assert!(Arc::ptr_eq(&held, &state(0)));
-        for mask in 1..=RECENT_STATES as u32 {
-            state(mask);
-        }
-        assert!(!Arc::ptr_eq(&held, &state(0)));
-        assert_eq!(held.describe(), state(0).describe());
     }
 
     #[test]

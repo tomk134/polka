@@ -216,6 +216,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -267,8 +269,7 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    describe_calls(&calls, 0)
+    stall_snapshot(&CALLS)
 }
 
 /// The progress thread must not wait on a worker or format under its lock.
@@ -311,16 +312,12 @@ fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    digest(kind, root, code, state).to_hex()[..32].to_owned()
-}
-
-pub(super) fn digest(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize()
+    h.finalize().to_hex()[..32].to_owned()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -531,23 +528,17 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
-/// A pending write already owns a shared payload. A validated file keeps
-/// its original allocation alive through the synchronous driver call.
-enum Blob {
-    Queued(Arc<[u8]>),
-    File(Vec<u8>),
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
 }
 
-impl Blob {
-    fn from_file(bytes: Vec<u8>) -> Option<Self> {
-        validated_payload(&bytes)?;
-        Some(Self::File(bytes))
-    }
-
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Queued(bytes) => bytes,
-            Self::File(bytes) => &bytes[HEADER..],
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
         }
     }
 }
@@ -555,7 +546,7 @@ impl Blob {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Blob),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -565,7 +556,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(Blob::Queued(blob.clone()));
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -574,7 +565,8 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -741,76 +733,6 @@ impl Attempt<'_> {
     }
 }
 
-// The root is interned per device and kept alive by ROOT_CACHE. Keep the
-// full descriptor digest here, independently of the shorter filename.
-type ShadowKey = (usize, blake3::Hash);
-type ShadowSlot<T> = Arc<Mutex<Option<T>>>;
-
-#[derive(Default)]
-struct Shadows<T>(Mutex<HashMap<ShadowKey, ShadowSlot<T>>>);
-
-impl<T: Clone> Shadows<T> {
-    fn get<E>(
-        &self,
-        key: ShadowKey,
-        active: impl FnOnce() -> bool,
-        create: impl FnOnce() -> Result<T, E>,
-    ) -> Result<(T, bool), E> {
-        let slot = {
-            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            // Recheck under the lock so no insertion can outlive finish_shadows.
-            if !active() {
-                drop(slots);
-                return create().map(|pso| (pso, false));
-            }
-            slots.entry(key).or_default().clone()
-        };
-        // Only peers with the same root and descriptor wait on a driver call.
-        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pso) = held.as_ref() {
-            return Ok((pso.clone(), true));
-        }
-        let pso = create()?;
-        *held = Some(pso.clone());
-        Ok((pso, false))
-    }
-
-    fn clear(&self) {
-        let old = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        drop(old);
-    }
-}
-
-static SHADOWS: OnceLock<Shadows<ID3D12PipelineState>> = OnceLock::new();
-pub(super) static SHADOW_REUSED: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn finish_shadows() {
-    if let Some(shadows) = SHADOWS.get() {
-        shadows.clear();
-    }
-}
-
-pub(super) fn shadow_pipeline(
-    name: &str,
-    key: ShadowKey,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    if !super::make::startup_active() || !WAITS_FOR_ROOM.get() || WARMING.get().0
-        || crate::pix::capturing() || crate::host::names_on()
-    {
-        return create();
-    }
-    let (pso, reused) = SHADOWS.get_or_init(|| Shadows(Mutex::new(HashMap::new())))
-        .get(key, super::make::startup_active, create)?;
-    if reused {
-        // A hit bypasses pass_over_if_on_disk. Record the same name for this
-        // logical pipeline's manifest entry. Warming never enters this path.
-        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-        SHADOW_REUSED.fetch_add(1, Relaxed);
-    }
-    Ok(pso)
-}
-
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
@@ -827,18 +749,17 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let blob = blob.payload();
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(blob) })
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1387,7 +1308,6 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
-        shadow_reused = SHADOW_REUSED.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
@@ -1424,6 +1344,37 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
+    }
 
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {
@@ -1486,105 +1437,12 @@ mod tests {
     }
 
     #[test]
-    fn shadow_creation_only_shares_successes_with_the_same_root_and_descriptor() {
-        let slots = Shadows::<u32>::default();
-        let key = (1, digest("mesh triangles", b"root", &[b"ms", b"ps"], "depth"));
-        assert_eq!(name("mesh triangles", b"root", &[b"ms", b"ps"], "depth"), &key.1.to_hex()[..32]);
-        let get = |key, result| slots.get(key, || true, || result);
-        assert_eq!(get(key, Err("refused")), Err("refused"));
-        assert_eq!(get(key, Ok(7)), Ok((7, false)));
-        assert_eq!(get(key, Err("should not run")), Ok((7, true)));
-        assert_eq!(get((2, key.1), Ok(8)), Ok((8, false)));
-        for (i, different) in [
-            digest("mesh triangles", b"root", &[b"m", b"sps"], "depth"),
-            digest("mesh triangles", b"root", &[b"ms", b"ps"], "other"),
-            digest("mesh triangles", b"other", &[b"ms", b"ps"], "depth"),
-            digest("graphics", b"root", &[b"ms", b"ps"], "depth"),
-        ].into_iter().enumerate() {
-            let value = 9 + i as u32;
-            assert_eq!(get((1, different), Ok(value)), Ok((value, false)));
-        }
-        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(3)), Ok((3, false)));
-        slots.clear();
-        assert_eq!(get(key, Ok(4)), Ok((4, false)));
-    }
-
-    #[test]
-    fn shadow_peers_share_one_call_and_shutdown_releases_the_temporary_references() {
-        let slots = Shadows::<Arc<u8>>::default();
-        let key = (1, blake3::hash(b"same shadow"));
-        let gate = std::sync::Barrier::new(8);
-        let made = AtomicU64::new(0);
-        let handles = std::thread::scope(|s| {
-            let peers: Vec<_> = (0..8).map(|_| s.spawn(|| {
-                gate.wait();
-                slots.get(key, || true, || {
-                    made.fetch_add(1, Relaxed);
-                    Ok::<_, ()>(Arc::new(1))
-                }).unwrap()
-            })).collect();
-            peers.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
-        });
-        assert_eq!(made.load(Relaxed), 1);
-        assert_eq!(handles.iter().filter(|(_, shared)| *shared).count(), 7);
-        slots.clear();
-        assert_eq!(Arc::strong_count(&handles[0].0), 8);
-        assert!(handles.iter().all(|(p, _)| Arc::ptr_eq(&handles[0].0, p)));
-    }
-
-    #[test]
-    fn ending_startup_during_a_shadow_creation_cannot_repopulate_the_cache() {
-        let slots = Shadows::<u8>::default();
-        let key = (1, blake3::hash(b"late"));
-        let result = slots.get(key, || true, || {
-            // Neither the map lock nor the queue lock is held inside creation.
-            slots.clear();
-            Ok::<_, ()>(1)
-        });
-        assert_eq!(result, Ok((1, false)));
-        assert!(slots.0.lock().unwrap().is_empty());
-        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(2)), Ok((2, false)));
-        assert!(slots.0.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
             let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
-        }
-    }
-
-    #[test]
-    fn loaded_blob_borrows_the_validated_payload_without_copying() {
-        let payload = b"driver payload";
-        let mut bytes = header(payload).to_vec();
-        bytes.extend_from_slice(payload);
-        let address = bytes[HEADER..].as_ptr();
-        let file = Blob::from_file(bytes).unwrap();
-        assert_eq!(file.payload(), payload);
-        assert_eq!(file.payload().as_ptr(), address);
-
-        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
-        let queued = Blob::Queued(shared.clone());
-        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
-        drop(shared);
-        assert_eq!(queued.payload(), payload);
-    }
-
-    #[test]
-    fn loaded_blob_rejects_invalid_files_before_exposing_payloads() {
-        let mut bytes = header(b"x").to_vec();
-        bytes.push(b'x');
-        for offset in [0, 8, 16, HEADER] {
-            let mut damaged = bytes.clone();
-            damaged[offset] ^= 1;
-            assert!(Blob::from_file(damaged).is_none());
-        }
-        for end in 0..=HEADER {
-            assert!(Blob::from_file(bytes[..end].to_vec()).is_none());
         }
     }
 

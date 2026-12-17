@@ -1,22 +1,22 @@
 # Polka
 
-Polka is literally [VODKA](https://github.com/skuza-oss/vodka) with some tweaks. Everything below this section is VODKA's own README and applies unchanged; all credit for the layer goes to skuza and the VODKA contributors. Based on VODKA v0.7.6.
+Polka is literally [VODKA](https://github.com/skuza-oss/vodka) with some tweaks. Everything below this section is VODKA's own README and applies unchanged; all credit for the layer goes to skuza and the VODKA contributors. Based on VODKA v0.7.7.
 
 What is different:
 
-- **Frame Warp fork work**: Frame Warp in line with DLSS frame generation (frame generation gets the depth, motion vectors and camera of the warped picture), stick and camera learning changes, truekeys mouse support.
-- **58 open VODKA pull requests applied** (memory and CPU work that fits onto v0.7.6 without touching the shader cache): #2002 #2006 #2034 #2037 #2043 #2044 #2048 #2057 #2069 #2115 #2125 #2143 #2149 #2274 #2298 #2412 #2451 #2473 #2552 #2656 #2665 #2701 #2706 #2710 #2712 #2714 #2718 #2725 #2737 #2745 #2757 #2764 #2770 #2779 #2787 #2800 #2806 #2817 #2834 #2844 #2858 #2864 #2866 #2867 #2869 #2871 #2874 #2886 #2946 #2976 #3009 #3020 #3089 #3100 #3132 #3233 #3238 #3265. Credit to their authors; see each pull request on skuza-oss/vodka.
-- **Mirrors work again**: open VODKA pull requests #3271 (a mirror whose temporal weights are unbound shows the current light instead of black) and #3350 (root bindings sent again after a barrier or a write).
+- **Frame Warp fork work**: Frame Warp in line with DLSS frame generation (frame generation gets the depth, motion vectors and camera of the warped picture), stick and camera learning changes, truekeys mouse support. Polka keeps its own Frame Warp in place of v0.7.7's.
+- **Open VODKA pull requests carried over**: the v0.7.6-based Polka had 58 open pull requests applied. VODKA v0.7.7 took many of them in its own form (for those Polka now uses VODKA's version); the rest stay applied where they still fit, among them memory, texture and CPU work (`xmem`, texture reads, shadow copies, staging, pager). Credit to their authors; see each pull request on skuza-oss/vodka.
+- **Mirrors work again**: open VODKA pull request #3271 (a mirror whose temporal weights are unbound shows the current light instead of black). #3350 is in VODKA v0.7.7 itself now.
 - **`LARP_CARD_RESERVE_MB=<n>`**: the layer leaves this many MB of whatever VRAM budget Windows gives it at that moment, so it starts giving up cache and far texture levels before the card is at the edge. Off unless set. 768 is a starting point on a 16 GB card.
 - **`LARP_COLD_TEXTURES=<seconds>`**: game textures nothing has used for that long move to the PC's memory in the background, from 1 GB under the card's limit on, and come back when something uses them. It stops while the PC has less than 768 MB of memory free. Off unless set; 15 is a starting point. New.
 - **PS5 Pro profile**: `scripts/ps5pro.ps1` (also in the release zip) sets the game's own quality settings to a PS5 Pro level, above the Series X defaults: global illumination, reflections, lighting, particles, shadows, fur, tessellation, volumetrics and more. The upscaler, render scale and frame generation stay as you have them. Close the game, run `powershell -ExecutionPolicy Bypass -File ps5pro.ps1`; `-Undo` puts your settings back. It costs frame rate: about 43 fps in the city on an RTX 5070 Ti at 1440p with Ray Reconstruction. New.
-- **Streamed geometry in heaps of its own**: its chunks no longer sit in the heaps of the buffers a frame makes, which they kept from emptying (582 MB lay free there on average over 36 minutes of play). New.
 - **`prepare-shaders` honours `LARP_SHADER_SAVE=<dir>`**: every program's container and translation written by hash, without running the game. New.
+- **Reflex with frame generation off**: after the driver's sleep, a game tick that would begin early waits for an even step, so motion stays even on a card-limited frame rate. `LARP_REFLEX_EVEN=0` turns it off. New.
 - **The launcher's updater** looks at this repository's releases instead of VODKA's.
 
 Suggested switches beside it: `LARP_ALLOCATOR_RESETS=600` (VODKA's own, default only under Wine) and leave `LARP_KEPT_MIPS_MB` unset. On a 16 GB card, `LARP_TEX_BLOCK_MB=32` and `LARP_CARD_HEAP_MB=64` (VODKA's own, its sizes for small cards) leave less memory unused inside its heaps.
 
-Experimental and lightly tested. Shader and pipeline caches from VODKA v0.7.2 to v0.7.6 are reused as they are. Same license as VODKA (GPL-3.0).
+Experimental and lightly tested. As with VODKA v0.7.7, the first start after v0.7.6 translates every shader and rebuilds the pipelines once; keep your cache folder. The build is not profile-guided as VODKA's own release exe is. Same license as VODKA (GPL-3.0).
 
 ---
 
@@ -36,7 +36,8 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Requirements
 
-- **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
+- **Minimum GPU** is **NVIDIA RTX** or **AMD Radeon RX 6000+ (RDNA 2+)**, with **8 GB or more of VRAM** on either family. NVIDIA RTX is the tested Windows configuration. GPUs without mesh shaders may show missing objects.
+- ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
 - Selected Radeon RX 7000 cards enable the car glass shader by default. RX 6000, RX 9000 and unrecognized Radeon devices skip it because some drivers hang or crash during compilation. Car windows may appear dark or flicker when it is skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to disable the shader on other Radeon cards.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
@@ -171,6 +172,10 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
+### Photo mode export
+
+Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `screenshots` folder under Vodka's active data directory. Run `vodka.exe config` to see the directory, or set `LARP_DATA_DIR` to choose it. HDR10 captures are converted to SDR for the PNG.
+
 ### Post-Processing & Screen Effects
 
 In **Settings → Graphics → Post-Processing & Screen Effects** (also in `settings.ini` and the in-game `F10` menu), you can toggle:
@@ -241,7 +246,7 @@ Choose **Settings → Advanced → Shader preparation**. **Full** is the launche
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
-Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
+Keep the shader cache when updating. Upgrading to v0.7.7 requires one shader rebuild. Future updates can reuse unchanged translations when your GPU profile and settings match the verified shader table. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
