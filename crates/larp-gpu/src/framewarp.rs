@@ -709,6 +709,8 @@ struct PoseTracker {
     /// The camera's turn a second for a stick held full over (right and up; signed, as the
     /// title turns for it), learned while the stick is held steady. 0: not known yet.
     stick_gain: [f64; 2],
+    /// Readings in a row that had the camera turn against a known `stick_gain`.
+    gain_against: [u8; 2],
     /// Whether the camera was last seen to answer the stick: not after a reset, nor once the
     /// stick was held and the camera stood still (a wheel, a menu, a view that is not its).
     stick_answers: bool,
@@ -916,6 +918,7 @@ impl PoseTracker {
             frame_s: 0.0,
             stick_mean: [0.0; 2],
             stick_gain: [0.0; 2],
+            gain_against: [0; 2],
             stick_answers: false,
             push_sign: [0; 2],
             push_ns: [0; 2],
@@ -942,6 +945,7 @@ impl PoseTracker {
         self.memory.load();
         if self.cam_key != Some(key) {
             self.stick_gain = [0.0; 2];
+            self.gain_against = [0; 2];
         }
         self.stick_answers = false;
         self.push_sign = [0; 2];
@@ -1217,6 +1221,49 @@ impl PoseTracker {
         (nx, ny)
     }
 
+    /// The turn a frame is drawn ahead by at `now` (`part` of the turn foretold, held to `reach`
+    /// warp limits), with the title's own forward axis `fwd0`. `None`: nothing can be said.
+    fn ahead_step(&mut self, now: u64, fwd0: [f64; 3], part: f64, reach: f64) -> Option<[f64; 2]> {
+        let rate = self.turn_rate(now);
+        let mut turn = rate.map(|r| r * self.ahead_lead * part);
+        // No further than the warp can take back (see `AHEAD_REACH_BITS`).
+        let most = (self.limit * reach).min(0.06);
+        let size = turn[0].hypot(turn[1]);
+        if !size.is_finite() {
+            return None;
+        }
+        if size > most {
+            turn = turn.map(|t| if most > 0.0 { t * most / size } else { 0.0 });
+        }
+        // Eased as it grows; taken back no faster than the camera itself still moves its way (as
+        // the whole lead is in `predict`).
+        let (last, moved) = match self.ahead_last {
+            Some((ts, fwd)) if now.saturating_sub(ts) < 120_000_000 => {
+                let elevation = |f: [f64; 3]| f[2].atan2(f[0].hypot(f[1]));
+                let yaw = (fwd[1] * fwd0[0] - fwd[0] * fwd0[1]).atan2(fwd[0] * fwd0[0] + fwd[1] * fwd0[1]);
+                (self.ahead_turn, [yaw, elevation(fwd0) - elevation(fwd)])
+            }
+            _ => ([0.0; 2], [0.0; 2]),
+        };
+        for i in 0..2 {
+            let target = if turn[i] * last[i] < 0.0 { 0.0 } else { turn[i] };
+            let mut step = target - last[i];
+            if step * last[i] < 0.0 {
+                let most = take_back(last[i], moved[i]);
+                step = step.clamp(-most, most);
+            } else {
+                step *= 0.5;
+            }
+            turn[i] = last[i] + step;
+        }
+        if turn[0].hypot(turn[1]) < 1e-5 {
+            turn = [0.0; 2];
+        }
+        self.ahead_turn = turn;
+        self.ahead_last = Some((now, fwd0));
+        Some(turn)
+    }
+
     /// `view` is the title's own camera of the frame; `ahead` the turn the frame was drawn
     /// ahead of it by, which the warp no longer has to make.
     fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool, ahead: [f64; 2]) -> Prediction {
@@ -1301,7 +1348,15 @@ impl PoseTracker {
                 && self.cam_rate[i].abs() > 0.087
             {
                 let ratio = self.cam_rate[i] / mean;
-                if self.stick_gain[i] == 0.0 || self.stick_gain[i] * ratio < 0.0 {
+                // One reading the other way is the camera turning on its own against the stick (a
+                // car's, as it follows the car): only three in a row say the stick turns it so.
+                let against = self.stick_gain[i] * ratio < 0.0;
+                self.gain_against[i] = if against { self.gain_against[i] + 1 } else { 0 };
+                if against && self.gain_against[i] < 3 {
+                    continue;
+                }
+                if self.stick_gain[i] == 0.0 || against {
+                    self.gain_against[i] = 0;
                     self.stick_gain[i] = ratio;
                     tracing::info!(axis = i, deg_a_second = format_args!("{:.0}", ratio.to_degrees()),
                         "frame warp: the camera's turn for the stick learned (frame_warp_stick_start)");
@@ -1447,7 +1502,7 @@ impl PoseTracker {
             || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
         Prediction { turn: self.correction, radius: self.orbit.effective(), trusted, reset: false,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
-            observed, error, raw, newer: newer.is_some() }
+            observed, error, raw, newer: newer.is_some(), ground: 0.0 }
     }
 }
 
@@ -1495,45 +1550,9 @@ pub fn draw_ahead(camera: &mut [[f32; 4]; 4], origin: [f64; 3]) {
     let vehicle = VEHICLE.load(Ordering::Relaxed);
     let now = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    let rate = tracker.turn_rate(now);
-    let mut turn = rate.map(|r| r * tracker.ahead_lead * part);
-    // No further than the warp can take back (see `AHEAD_REACH_BITS`).
-    let most = (tracker.limit * f32::from_bits(AHEAD_REACH_BITS.load(Ordering::Relaxed)) as f64).min(0.06);
+    let reach = f32::from_bits(AHEAD_REACH_BITS.load(Ordering::Relaxed)) as f64;
+    let Some(mut turn) = tracker.ahead_step(now, fwd0, part, reach) else { return };
     let size = turn[0].hypot(turn[1]);
-    if !size.is_finite() {
-        return;
-    }
-    if size > most {
-        turn = turn.map(|t| if most > 0.0 { t * most / size } else { 0.0 });
-    }
-    // Eased as it grows; taken back no faster than the camera itself still moves its way (as
-    // the whole lead is in `predict`).
-    let (last, moved) = match tracker.ahead_last {
-        Some((ts, fwd)) if now.saturating_sub(ts) < 120_000_000 => {
-            let elevation = |f: [f64; 3]| f[2].atan2(f[0].hypot(f[1]));
-            let yaw = (fwd[1] * fwd0[0] - fwd[0] * fwd0[1]).atan2(fwd[0] * fwd0[0] + fwd[1] * fwd0[1]);
-            (tracker.ahead_turn, [yaw, elevation(fwd0) - elevation(fwd)])
-        }
-        _ => ([0.0; 2], [0.0; 2]),
-    };
-    for i in 0..2 {
-        let target = if turn[i] * last[i] < 0.0 { 0.0 } else { turn[i] };
-        let mut step = target - last[i];
-        if step * last[i] < 0.0 {
-            let most = take_back(last[i], moved[i]);
-            step = step.clamp(-most, most);
-        } else {
-            step *= 0.5;
-        }
-        turn[i] = last[i] + step;
-    }
-    let mut size = turn[0].hypot(turn[1]);
-    if size < 1e-5 {
-        turn = [0.0; 2];
-        size = 0.0;
-    }
-    tracker.ahead_turn = turn;
-    tracker.ahead_last = Some((now, fwd0));
     let own = [right0, up0, fwd0.map(|v| -v)];
     let mut shift = [0.0; 3];
     if size >= 1e-5 {
@@ -1612,6 +1631,8 @@ struct Prediction {
     error: [f64; 2],
     raw: [f64; 2],
     newer: bool,
+    /// The camera's height above the ground (metres), 0 where the ground is not followed.
+    ground: f64,
 }
 
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
@@ -1753,6 +1774,309 @@ pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) 
 #[cfg(test)]
 fn build_target_view(rendered: &View, yaw: f64, pitch: f64) -> View {
     orbit_view(rendered, yaw, pitch, 0.0)
+}
+
+/// Whether a turn is shown as a shift of the picture (`LARP_FRAME_WARP_SHIFT`, 0 for no; yes
+/// by default). Not once its pass could not be made.
+fn shifts() -> bool {
+    static SHIFT: OnceLock<bool> = OnceLock::new();
+    !SHIFT_FAILED.load(Ordering::Relaxed)
+        && *SHIFT.get_or_init(|| {
+            let on = std::env::var("LARP_FRAME_WARP_SHIFT")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+                .unwrap_or(true);
+            tracing::info!(on, "frame warp: a turn is shown as a shift of the picture, nothing moves at its top and bottom (LARP_FRAME_WARP_SHIFT)");
+            on
+        })
+}
+static SHIFT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The camera a warp shows: the rendered one turned (and moved, by `radius`), or for a turn
+/// alone the same with its picture shifted ([`shifts`]). Our own pass (`own`) turns the picture.
+fn warp_target(rendered: &View, yaw: f64, pitch: f64, radius: f64, own: bool) -> View {
+    if !own && radius == 0.0 && shifts() { shifted_view(rendered, yaw, pitch) } else { orbit_view(rendered, yaw, pitch, radius) }
+}
+
+/// The rendered camera with its picture shifted by as much as the turn moves its middle. A
+/// turn also tilts and widens the picture towards its corners, so one to the side uncovers
+/// strips at the top and bottom, with nothing to show there (15 pixels at a corner for a
+/// degree, at 1440 lines). A shift to the side moves no line up or down. A camera that looks
+/// down turns its lower lines less than its upper ones: each line is shifted by its own turn.
+fn shifted_view(rendered: &View, yaw: f64, pitch: f64) -> View {
+    let shown = |yaw: f64, pitch: f64, y: f64| {
+        let m = rendered.clip_to_clip_of(&orbit_view(rendered, yaw, pitch, 0.0));
+        let at = |c: usize| y * m[1][c] + 0.5 * m[2][c] + m[3][c];
+        [at(0) / at(3), at(1) / at(3)]
+    };
+    let by = [
+        if yaw == 0.0 { 0.0 } else { shown(yaw, 0.0, 0.0)[0] },
+        if pitch == 0.0 { 0.0 } else { shown(0.0, pitch, 0.0)[1] },
+    ];
+    let slant = if yaw == 0.0 || !ground_follows() { 0.0 } else { shown(yaw, 0.0, 0.5)[0] - shown(yaw, 0.0, -0.5)[0] };
+    let mut view = *rendered;
+    for r in 0..4 {
+        view.to_clip[r][0] += by[0] * rendered.to_clip[r][3] + slant * rendered.to_clip[r][1];
+        view.to_clip[r][1] += by[1] * rendered.to_clip[r][3];
+    }
+    for c in 0..4 {
+        view.from_clip[1][c] -= slant * rendered.from_clip[0][c];
+        view.from_clip[3][c] -= (by[0] - slant * by[1]) * rendered.from_clip[0][c] + by[1] * rendered.from_clip[1][c];
+    }
+    view
+}
+
+/// Whether the ground follows the camera around its pivot in a shifted picture
+/// (`LARP_FRAME_WARP_GROUND`, 0 for no; yes by default).
+fn ground_follows() -> bool {
+    static FOLLOWS: OnceLock<bool> = OnceLock::new();
+    *FOLLOWS.get_or_init(|| {
+        let on = std::env::var("LARP_FRAME_WARP_GROUND")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true);
+        tracing::info!(on, "frame warp: the ground moves as the camera goes around the player (LARP_FRAME_WARP_GROUND)");
+        on
+    })
+}
+
+/// What the ground below the horizon is shifted by beside the rest of the picture. A camera in
+/// third person goes around its pivot as it turns: what is far moves one way, what is at the
+/// pivot stays, and the ground nearer than it moves the other way. Ground `h` below the camera
+/// is as near as its line is below the horizon, so that this grows evenly from there down; and
+/// what stands on it moves by less than it did with the shift alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Lean {
+    /// Widths of the picture to the right for each height of it below `from`.
+    slope: f64,
+    /// The horizon's line (0 the picture's top, 1 its bottom; it may be outside).
+    from: f64,
+    /// The camera's own way to the right (metres) that the ground is seen to move by.
+    side: f64,
+}
+
+impl Lean {
+    fn constants(self) -> [f32; 2] {
+        [self.slope as f32, self.from as f32]
+    }
+}
+
+/// The most the bottom line is taken back by, in shifts: what is right under the camera.
+const LEAN_MOST: f64 = 2.5;
+
+/// `rendered`'s turn by `yaw` about a pivot `radius` in front of it, `height` above the ground.
+fn ground_lean(rendered: &View, yaw: f64, radius: f64, height: f64) -> Lean {
+    let down = rendered.to_world[2][2];
+    let level = (1.0 - down * down).max(0.0).sqrt();
+    let (across, upright) = (rendered.to_clip[0][0], rendered.to_clip[1][1]);
+    if yaw == 0.0 || radius <= 0.0 || height <= 0.0 || level < 0.05 || upright.abs() < 1e-6 || !ground_follows() {
+        return Lean::default();
+    }
+    let turn = yaw * level * across * 0.5;
+    let from = 0.5 * (1.0 - upright * down / level);
+    let slope = turn * radius * 2.0 * level / (upright * height);
+    let bottom = (slope * (1.0 - from)).abs();
+    let part = if bottom > LEAN_MOST * turn.abs() { LEAN_MOST * turn.abs() / bottom } else { 1.0 };
+    let lean = Lean { slope: slope * part, from, side: -yaw * radius * level * part };
+    if [lean.slope, lean.from, lean.side].iter().all(|v| v.is_finite()) { lean } else { Lean::default() }
+}
+
+/// `view` moved `side` metres to its right.
+fn moved_aside(mut view: View, side: f64) -> View {
+    for c in 0..3 {
+        view.to_world[3][c] += side * view.to_world[0][c];
+    }
+    view.from_world[3][0] -= side;
+    view
+}
+
+/// How high the camera is above the ground (metres, smoothed; 0: not known), from the depth of
+/// the picture's lower part some frames ago ([`record_ground`]).
+static GROUND_HEIGHT_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Where that depth is read: eight places across in each of four lines.
+const GROUND_PLACES: usize = 32;
+const GROUND_SLOTS: usize = 4;
+const GROUND_SLOT_BYTES: u64 = 256;
+fn ground_line(i: usize) -> f64 {
+    0.70 + 0.09 * (i / 8) as f64
+}
+
+/// A place's depth each, between two marks that say the frame's are all there.
+const GROUND_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    float2 g_size;
+    float g_mark;
+    float g_unused;
+};
+Texture2D<float> g_depth : register(t0);
+RWBuffer<float> g_out : register(u0);
+
+[numthreads(1, 1, 1)]
+void main() {
+    g_out[0] = g_mark;
+    for (uint i = 0u; i < 32u; i++) {
+        float2 uv = float2((float(i & 7u) + 0.5) / 8.0, 0.70 + 0.09 * float(i >> 3));
+        g_out[i + 1u] = g_depth.Load(int3(int2(uv * g_size), 0));
+    }
+    g_out[33] = g_mark;
+}
+"#;
+
+struct GroundProbe {
+    pass: FieldPass,
+    out: ID3D12Resource,
+    readback: ID3D12Resource,
+    ptr: *const f32,
+    waiting: [Option<(f32, View)>; GROUND_SLOTS],
+    count: u32,
+}
+
+// SAFETY: accessed strictly under the `ground_probe` mutex.
+unsafe impl Send for GroundProbe {}
+
+/// The probe, or `Err` once it could not be made.
+fn ground_probe() -> &'static Mutex<Result<Option<GroundProbe>, ()>> {
+    static PROBE: Mutex<Result<Option<GroundProbe>, ()>> = Mutex::new(Ok(None));
+    &PROBE
+}
+
+impl GroundProbe {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let pass = FieldPass::with(device, GROUND_HLSL, 1, 1, 4)?;
+        let buffer = |kind: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation; out pointer ours.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)? };
+            made.ok_or_else(windows::core::Error::empty)
+        };
+        let out = buffer(D3D12_HEAP_TYPE_DEFAULT, GROUND_SLOT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, GROUND_SLOT_BYTES * GROUND_SLOTS as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a readback buffer of ours, mapped for as long as it lives.
+        unsafe { readback.Map(0, None, Some(&mut ptr))? };
+        Ok(Self { pass, out, readback, ptr: ptr.cast::<f32>(), waiting: [None; GROUND_SLOTS], count: 0 })
+    }
+
+    /// The heights of the frames whose depth has come back since the last call.
+    fn arrived(&mut self) -> Vec<f64> {
+        let mut heights = Vec::new();
+        for (slot, waiting) in self.waiting.iter_mut().enumerate() {
+            let Some((mark, view)) = waiting else { continue };
+            // SAFETY: the slot's floats lie in the mapped buffer; the card may be writing them,
+            // which the two marks tell.
+            let read = |i: usize| unsafe { self.ptr.add(slot * GROUND_SLOT_BYTES as usize / 4 + i).read_volatile() };
+            if read(0) != *mark || read(GROUND_PLACES + 1) != *mark {
+                continue;
+            }
+            let depths: [f32; GROUND_PLACES] = std::array::from_fn(|i| read(i + 1));
+            heights.extend(height_of(view, &depths));
+            *waiting = None;
+        }
+        heights
+    }
+
+    fn record(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource, size: [u32; 2], view: &View) {
+        self.count = self.count % 1_000_000 + 1;
+        let mark = self.count as f32;
+        let at = self.count as usize % GROUND_SLOTS;
+        self.waiting[at] = Some((mark, *view));
+        let pass = &mut self.pass;
+        let slot = pass.next_slot % FIELD_SLOTS;
+        pass.next_slot = pass.next_slot.wrapping_add(1);
+        let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 2 + i) as usize) * (pass.step as usize) };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 2) * u64::from(pass.step) };
+        // SAFETY: a live texture.
+        let format = field_depth_srv(unsafe { depth.GetDesc() }.Format);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: GROUND_PLACES as u32 + 2, ..Default::default() },
+            },
+        };
+        let cb = [size[0].max(1) as f32, size[1].max(1) as f32, mark, 0.0];
+        // SAFETY: an open list of ours; the depth is in `NON_PIXEL_SHADER_RESOURCE`; descriptors
+        // of a ring slot of our own heap; our buffer is left as it was found.
+        unsafe {
+            device.CreateShaderResourceView(depth, Some(&srv), cpu(0));
+            device.CreateUnorderedAccessView(&self.out, None, Some(&uav), cpu(1));
+            list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(0, cb.len() as u32, cb.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.SetPipelineState(&pass.pso);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&self.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&self.readback, at as u64 * GROUND_SLOT_BYTES, &self.out, 0, (GROUND_PLACES as u64 + 2) * 4);
+            list.ResourceBarrier(&[transition(&self.out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+    }
+}
+
+/// The camera's height above the ground by the depth at [`GROUND_PLACES`] places: each gives the
+/// same for level ground, and the one in the middle is taken, so that the player and other
+/// things in the way do not count. `None`: too few of them are below the horizon.
+fn height_of(view: &View, depths: &[f32; GROUND_PLACES]) -> Option<f64> {
+    let c = &view.to_clip;
+    let down = view.to_world[2][2];
+    let level = (1.0 - down * down).max(0.0).sqrt();
+    if c[1][1].abs() < 1e-6 || c[2][3] == 0.0 || c[3][2] == 0.0 {
+        return None;
+    }
+    let mut heights: Vec<f64> = (0..GROUND_PLACES)
+        .filter_map(|i| {
+            let below = down - (1.0 - 2.0 * ground_line(i)) / c[1][1] * level;
+            let near = (f64::from(depths[i]) - c[2][2] / c[2][3]) / c[3][2];
+            (below > 0.04 && near > 1.0 / 60.0).then(|| below / near)
+        })
+        .filter(|h| h.is_finite())
+        .collect();
+    if heights.len() < 8 {
+        return None;
+    }
+    heights.sort_by(f64::total_cmp);
+    Some(heights[heights.len() / 2].clamp(0.4, 8.0))
+}
+
+/// Takes in the ground's depth that has come back, and records the reading of this frame's.
+fn record_ground(host: &Host, list: &ID3D12GraphicsCommandList, inputs: &WarpFrameInputs) {
+    let mut probe = ground_probe().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(made) = probe.as_mut() else { return };
+    if made.is_none() {
+        match GroundProbe::new(&host.device) {
+            Ok(new) => *made = Some(new),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame warp: the ground's depth cannot be read; it moves with the rest of the picture");
+                println!("frame warp     the ground's depth cannot be read ({e}); it moves with the rest of the picture");
+                *probe = Err(());
+                return;
+            }
+        }
+    }
+    let Some(made) = made.as_mut() else { return };
+    for height in made.arrived() {
+        let old = f64::from_bits(GROUND_HEIGHT_BITS.load(Ordering::Relaxed));
+        let new = if old > 0.0 { old + (height - old) * 0.15 } else { height };
+        GROUND_HEIGHT_BITS.store(new.to_bits(), Ordering::Relaxed);
+    }
+    made.record(&host.device, list, &inputs.depth, inputs.depth_size, &inputs.view);
 }
 
 fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f64) -> View {
@@ -2379,7 +2703,7 @@ fn foretell(inputs: &WarpFrameInputs) -> (u64, Prediction) {
         (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
 
     let c = inputs.consumed;
-    let pred = {
+    let mut pred = {
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
         let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
             || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
@@ -2395,6 +2719,16 @@ fn foretell(inputs: &WarpFrameInputs) -> (u64, Prediction) {
     if !pred.reset {
         TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
     }
+    // A shift up or down uncovers the top or the bottom of the picture, which is then stretched
+    // to the edge: the camera's own nod (a car on a bump, a camera that levels itself) did that
+    // all the time. Only the turn to the side is shown.
+    let orbit = f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)) as f64;
+    if !own_pass() && pred.radius * orbit == 0.0 && shifts() {
+        pred.turn[1] = 0.0;
+        if !c.first && !c.vehicle {
+            pred.ground = f64::from_bits(GROUND_HEIGHT_BITS.load(Ordering::Relaxed));
+        }
+    }
     (now, pred)
 }
 
@@ -2409,8 +2743,10 @@ pub(crate) fn plan_for_fg(inputs: &WarpFrameInputs) -> Option<View> {
     let [dyaw, dpitch] = pred.turn;
     let radius = pred.radius * f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)) as f64;
     let warps = dyaw.hypot(dpitch).to_degrees() >= 0.02;
+    // The camera is moved by what the ground is seen to move by: its depth says the rest.
+    let side = ground_lean(&inputs.view, dyaw, pred.radius, pred.ground).side;
     *PLANNED.lock().unwrap_or_else(|e| e.into_inner()) = Some((inputs.consumed.frame_ns, now, pred));
-    warps.then(|| orbit_view(&inputs.view, dyaw, dpitch, radius))
+    warps.then(|| moved_aside(warp_target(&inputs.view, dyaw, dpitch, radius, own_pass()), side))
 }
 
 pub(crate) fn record_warp(
@@ -2467,6 +2803,9 @@ pub(crate) fn record_warp(
     // the turn it gets is read again while it waits on the card.
     let late = own && pred.trusted && !pred.reset && moving && LATE.load(Ordering::Relaxed)
         && LATCH_LEAD_NS.load(Ordering::Relaxed) > 0;
+    if !own && !c.first && !c.vehicle && pred.radius * orbit == 0.0 && shifts() && ground_follows() {
+        record_ground(host, list, inputs);
+    }
     if turn_deg < 0.02 && !late {
         return None;
     }
@@ -2492,7 +2831,10 @@ pub(crate) fn record_warp(
     let output = eng.output.as_ref()?.clone();
 
     let orbit = f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)) as f64;
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius * orbit);
+    // A shift needs neither NVIDIA's warp nor a margin: every line of it is the picture's own.
+    let shift = !own && pred.radius * orbit == 0.0 && shifts();
+    let target_view = warp_target(&inputs.view, dyaw, dpitch, pred.radius * orbit, own);
+    let lean = if shift { ground_lean(&inputs.view, dyaw, pred.radius, pred.ground) } else { Lean::default() };
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -2540,6 +2882,7 @@ pub(crate) fn record_warp(
     // With a mirrored margin around the picture and the depth (see section 5), the
     // warp has something other than the repeated edge line to bring in at the edges.
     let mut latch_tag = 0;
+    let mut held = false;
     let ok = if own {
         let frame = LatchFrame {
             tag: 0,
@@ -2563,6 +2906,10 @@ pub(crate) fn record_warp(
             }
             None => false,
         }
+    } else if shift {
+        let back = to_f32_16(&target_view.clip_to_clip_of(&inputs.view));
+        held = record_shift(host, list, hudless_tex, &output, out_size, color_fmt, &back, lean);
+        held
     } else {
     let padded =
         record_padded_inputs(host, list, hudless_tex, &inputs.depth, out_size, inputs.depth_size, color_fmt);
@@ -2591,7 +2938,15 @@ pub(crate) fn record_warp(
         ),
     });
     if ok && let Some(p) = &padded {
-        record_padded_output(list, p, &output, out_size);
+        // A warp that moves the camera too is not one mapping of the picture: it is copied as it is.
+        let turns = pred.radius * orbit == 0.0;
+        held = turns && {
+            let back = to_f32_16(&target_view.clip_to_clip_of(&inputs.view));
+            record_held_output(host, list, p, &output, out_size, color_fmt, &back)
+        };
+        if !held {
+            record_padded_output(list, p, &output, out_size);
+        }
     }
     ok
     };
@@ -2640,11 +2995,15 @@ pub(crate) fn record_warp(
             push_starts = PUSHED.swap(0, Ordering::Relaxed),
             waits_ms = format_args!("{:.1}", LATCH_WAIT_NS.load(Ordering::Relaxed) as f64 * 1e-6),
             late_read_ms = format_args!("{:.1}", LATCH_LEAD_NS.load(Ordering::Relaxed) as f64 * 1e-6),
+            pivot_m = format_args!("{:.2}", pred.radius),
+            ground_m = format_args!("{:.2}", pred.ground),
             "frame warp (Reflex 2): telemetry"
         );
     }
 
     LAST_LATCH.store(latch_tag, Ordering::Release);
+    LAST_HELD.store(held, Ordering::Release);
+    *LAST_LEAN.lock().unwrap_or_else(|e| e.into_inner()) = lean.constants();
     *LAST_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_view);
     Some(output)
 }
@@ -2670,6 +3029,10 @@ pub(crate) fn record_warp(
 static LAST_TARGET: Mutex<Option<View>> = Mutex::new(None);
 /// The tag of that frame's camera on the card when our own pass warped it (0: none).
 static LAST_LATCH: AtomicU32 = AtomicU32::new(0);
+/// Whether that frame's warp was held at the picture's edges (section 5).
+static LAST_HELD: AtomicBool = AtomicBool::new(false);
+/// What its ground was shifted by beside the rest ([`Lean::constants`]).
+static LAST_LEAN: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
 static FIELD_REFUSED: AtomicBool = AtomicBool::new(false);
 static FIELD_TAGGED: AtomicU64 = AtomicU64::new(0);
 static FIELD_WARPED: AtomicU64 = AtomicU64::new(0);
@@ -3123,6 +3486,31 @@ fn align_failed(why: &str) {
     }
 }
 
+/// Whether the dark strip under a car moves with the car for frame generation
+/// (`LARP_FRAME_WARP_CAR_SHADOW`, 0 for no; yes by default). The title's vectors there are the
+/// road's, which streams past below a shadow that stays with its car: DLSS-G carried the shadow
+/// along with the road in the frames it makes. After @c0ldpiston's fix for AMD's generator
+/// (VODKA #1604), which finds the car by the same stencil.
+fn car_shadow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FRAME_WARP_CAR_SHADOW")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true);
+        tracing::info!(on, "frame warp: the shadow under a car moves with it for frame generation (LARP_FRAME_WARP_CAR_SHADOW)");
+        on
+    })
+}
+
+/// How a picture of `format` holds its light: 0 about a power of 2.2, 1 PQ, 2 as it is.
+fn light_kind(format: DXGI_FORMAT) -> f32 {
+    match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => 1.0,
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 2.0,
+        _ => 0.0,
+    }
+}
+
 const ALIGN_HLSL: &str = r#"
 cbuffer Cb : register(b0) {
     row_major float4x4 g_now;
@@ -3130,10 +3518,21 @@ cbuffer Cb : register(b0) {
     float2 g_depth_size;
     float2 g_vec_size;
     float2 g_mvec_scale;
+    // Not 0: this frame's warp, and the one before's, was held at the edges.
+    float2 g_held;
+    // The pixels a metre takes up a metre away (0: no car's shadow is looked for), one over the
+    // distance from the depth (times y, plus z), and how the picture holds its light.
+    float4 g_car;
+    float2 g_picture_size;
+    // What the ground was shifted by beside the rest (`Lean`), this frame and the one before.
+    float2 g_lean;
+    float2 g_lean_before;
     float2 g_unused;
 };
 Texture2D<float> g_depth : register(t0);
 Texture2D<float2> g_vectors : register(t1);
+Texture2D<uint2> g_kinds : register(t2);    // the title's stencil, in green
+Texture2D<float4> g_picture : register(t3); // the frame as rendered
 RWTexture2D<float> g_depth_out : register(u0);
 RWTexture2D<float2> g_vectors_out : register(u1);
 
@@ -3164,10 +3563,113 @@ float2 shown(float4x4 m, float2 uv, float d) {
 // The rendered pixel this frame's warp shows at `q`: a first guess, then two rounds of
 // fixed-point refinement. Nothing moves by more than a tenth of the screen.
 float2 source(float2 q) {
+    if (g_held.x != 0.0) {
+        return held_source(turn_back(g_now), q, g_lean);
+    }
     float2 s = q - (shown(g_now, q, depth_at(q)) - q);
     s -= shown(g_now, s, depth_at(s)) - q;
     s -= shown(g_now, s, depth_at(s)) - q;
     return q + clamp(s - q, -0.1, 0.1);
+}
+
+bool car_at(int2 p) {
+    return (g_kinds.Load(int3(p, 0)).g & 7u) == 2u;
+}
+
+float away_at(int2 p) {
+    return 1.0 / max(g_depth.Load(int3(p, 0)) * g_car.y + g_car.z, 1e-6);
+}
+
+float3 light_of(float3 c) {
+    if (g_car.w == 1.0) {
+        float3 e = pow(saturate(c), 1.0 / 78.84375);
+        return pow(max(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), 1.0 / 0.1593017578125);
+    }
+    return g_car.w == 2.0 ? max(c, 0.0) : pow(saturate(c), 2.2);
+}
+
+// The light of the picture around a pixel of the depth, over the grain of the asphalt.
+float light_at(int2 p) {
+    int2 at = int2((float2(p) + 0.5) / g_depth_size * g_picture_size);
+    int2 last = int2(g_picture_size) - 1;
+    float3 sum = light_of(g_picture.Load(int3(clamp(at, int2(0, 0), last), 0)).rgb);
+    sum += light_of(g_picture.Load(int3(clamp(at + int2(2, 1), int2(0, 0), last), 0)).rgb);
+    sum += light_of(g_picture.Load(int3(clamp(at + int2(-1, 2), int2(0, 0), last), 0)).rgb);
+    sum += light_of(g_picture.Load(int3(clamp(at + int2(-2, -1), int2(0, 0), last), 0)).rgb);
+    sum += light_of(g_picture.Load(int3(clamp(at + int2(1, -2), int2(0, 0), last), 0)).rgb);
+    return dot(sum, float3(0.2126, 0.7152, 0.0722)) / 5.0;
+}
+
+// A shown place's motion `moved`, or the car's where `s` is the dark strip under one.
+float2 under_car(float2 s, float2 moved) {
+    int2 last = int2(g_depth_size) - 1;
+    int2 at = clamp(int2(s * g_depth_size), int2(0, 0), last);
+    float away = away_at(at);
+    float metre = g_car.x / away;
+    if (metre < 12.0 || car_at(at)) {
+        return moved;
+    }
+    // The car right above: no part of one is so thin that four looks miss it. Then its lower edge.
+    float reach = min(0.8 * metre, 0.15 * g_depth_size.y);
+    float up = 0.0;
+    [loop] for (uint i = 1u; i <= 4u; i++) {
+        int2 q = at - int2(0, int(ceil(reach * float(i) * 0.25)));
+        if (q.y < 0) {
+            return moved;
+        }
+        if (car_at(q)) {
+            up = reach * float(i) * 0.25;
+            break;
+        }
+    }
+    if (up == 0.0) {
+        return moved;
+    }
+    float below = up - reach * 0.25;
+    [unroll] for (uint j = 0u; j < 3u; j++) {
+        float middle = 0.5 * (below + up);
+        if (car_at(at - int2(0, int(ceil(middle))))) {
+            up = middle;
+        } else {
+            below = middle;
+        }
+    }
+    int2 edge = at - int2(0, int(ceil(up)));
+    float car_away = away_at(edge);
+    if (abs(car_away - away) > 4.0) {
+        return moved;
+    }
+    // A wheel's own turn is not the car's motion: that is read over the wheels where it can be.
+    int2 body = edge;
+    [unroll] for (int k = 2; k >= 1; k--) {
+        int2 q = edge - int2(0, int(0.4 * float(k) * metre));
+        if (q.y >= 0 && car_at(q) && abs(away_at(q) - car_away) < 2.5) {
+            body = q;
+            break;
+        }
+    }
+    int2 v = clamp(int2((float2(body) + 0.5) / g_depth_size * g_vec_size), int2(0, 0), int2(g_vec_size) - 1);
+    float2 with_car = g_vectors.Load(int3(v, 0)) * g_mvec_scale;
+    if (length((with_car - moved) * g_vec_size) < 1.0) {
+        return moved;
+    }
+    // Only what is dark next to the road around it: the second brightest of five places, so
+    // that one white line among them does not make lit asphalt look dark.
+    int2 places[5] = {
+        edge + int2(0, int(1.5 * reach)), edge + int2(0, int(2.0 * reach)), edge + int2(0, int(2.5 * reach)),
+        at + int2(int(2.2 * metre), 0), at - int2(int(2.2 * metre), 0)
+    };
+    float first = 0.0;
+    float second = 0.0;
+    [unroll] for (uint n = 0u; n < 5u; n++) {
+        if (all(places[n] >= 0) && all(places[n] <= last) && !car_at(places[n])) {
+            float light = light_at(places[n]);
+            second = max(second, min(first, light));
+            first = max(first, light);
+        }
+    }
+    float dark = second > 1e-4 ? saturate((0.45 - light_at(at) / second) * 5.0) : 0.0;
+    return lerp(moved, with_car, dark * (1.0 - smoothstep(0.6, 1.0, up / reach)));
 }
 
 [numthreads(8, 8, 1)]
@@ -3183,8 +3685,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         float2 s = source(q);
         int2 p = clamp(int2(mirrored(s) * g_vec_size), int2(0, 0), int2(g_vec_size) - int2(1, 1));
         // Where it was in the frame before as rendered, then where that frame's warp showed it.
-        float2 was = s + g_vectors.Load(int3(p, 0)) * g_mvec_scale;
-        g_vectors_out[id.xy] = (shown(g_before, was, depth_at(s)) - q) / g_mvec_scale;
+        float2 moved = g_vectors.Load(int3(p, 0)) * g_mvec_scale;
+        if (g_car.x > 0.0) {
+            moved = under_car(mirrored(s), moved);
+        }
+        float2 was = s + moved;
+        float2 at = g_held.y != 0.0 ? held_shown(turn_of(g_before), was, g_lean_before) : shown(g_before, was, depth_at(s));
+        g_vectors_out[id.xy] = (at - q) / g_mvec_scale;
     }
 }
 "#;
@@ -3196,6 +3703,11 @@ struct AlignCb {
     depth_size: [f32; 2],
     vec_size: [f32; 2],
     mvec_scale: [f32; 2],
+    held: [f32; 2],
+    car: [f32; 4],
+    picture_size: [f32; 2],
+    lean: [f32; 2],
+    lean_before: [f32; 2],
     unused: [f32; 2],
 }
 
@@ -3207,8 +3719,9 @@ struct AlignState {
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
     made_for: ([u32; 2], [u32; 2], i32),
-    /// The frame before's rendered-to-target clip mapping (`None`: it was left as rendered).
-    before: Option<[f32; 16]>,
+    /// The frame before's rendered-to-target clip mapping, whether its warp was held at the
+    /// edges, and what its ground was shifted by beside the rest (`None`: it was left as rendered).
+    before: Option<([f32; 16], bool, [f32; 2])>,
     frames: u64,
     warped: u64,
 }
@@ -3277,6 +3790,8 @@ fn align_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> 
 /// rest (`NON_PIXEL_SHADER_RESOURCE`), `depth_size` and `vectors_size` the parts of them the
 /// frame uses; ours come back in that same state, of those sizes. `None`: this frame and the
 /// one before were left as rendered (the title's own are right as they are), or this is off.
+/// `picture` is the frame as rendered, in `COPY_SOURCE` before and after: with it the dark strip
+/// under a car gets the car's motion ([`car_shadow`]), on frames left as rendered too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_aligned_inputs(
     host: &Host,
@@ -3288,6 +3803,7 @@ pub(crate) fn record_aligned_inputs(
     rendered: &View,
     mvec_scale: [f32; 2],
     reset: bool,
+    picture: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, ID3D12Resource)> {
     if !fg_align_active() {
         return None;
@@ -3309,7 +3825,7 @@ pub(crate) fn record_aligned_inputs(
         return None;
     };
     if state.pass.is_none() {
-        match FieldPass::with(&host.device, ALIGN_HLSL, 2, 2, (size_of::<AlignCb>() / 4) as u32) {
+        match FieldPass::with(&host.device, &[HOLD_HLSL, ALIGN_HLSL].concat(), 4, 2, (size_of::<AlignCb>() / 4) as u32) {
             Ok(pass) => state.pass = Some(pass),
             Err(e) => {
                 tracing::warn!(error = %e, "frame warp: the pass for frame generation's warped inputs was not made");
@@ -3333,7 +3849,9 @@ pub(crate) fn record_aligned_inputs(
 
     let target = LAST_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take();
     LAST_LATCH.store(0, Ordering::Release);
-    let now = target.as_ref().map(|target| to_f32_16(&rendered.clip_to_clip_of(target)));
+    let held = LAST_HELD.swap(false, Ordering::AcqRel);
+    let lean = std::mem::take(&mut *LAST_LEAN.lock().unwrap_or_else(|e| e.into_inner()));
+    let now = target.as_ref().map(|target| (to_f32_16(&rendered.clip_to_clip_of(target)), held, lean));
     let before = std::mem::replace(&mut state.before, now);
     state.frames += 1;
     state.warped += u64::from(now.is_some());
@@ -3348,27 +3866,59 @@ pub(crate) fn record_aligned_inputs(
             "frame warp: frame generation's inputs in line with the warp"
         );
     }
-    if now.is_none() && before.is_none() {
+    // SAFETY: a live texture.
+    let picture_desc = unsafe { picture.GetDesc() };
+    let kinds = match depth_fmt {
+        DXGI_FORMAT_R32G8X24_TYPELESS => Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+        DXGI_FORMAT_R24G8_TYPELESS => Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+        _ => None,
+    }
+    .filter(|_| car_shadow());
+    let c = &rendered.to_clip;
+    // The depth is what the camera's third column makes of a distance, over the fourth's.
+    let car = if kinds.is_some() && c[2][3] != 0.0 && c[3][2] != 0.0 {
+        [
+            (0.5 * f64::from(depth_size[1]) * c[1][1].abs()) as f32,
+            (1.0 / c[3][2]) as f32,
+            (-c[2][2] / c[2][3] / c[3][2]) as f32,
+            light_kind(picture_desc.Format),
+        ]
+    } else {
+        [0.0; 4]
+    };
+    if now.is_none() && before.is_none() && car[0] == 0.0 {
         return None;
     }
 
     let cb = AlignCb {
-        now: now.unwrap_or(UNWARPED),
-        before: before.unwrap_or(UNWARPED),
+        now: now.map_or(UNWARPED, |n| n.0),
+        before: before.map_or(UNWARPED, |b| b.0),
         depth_size: [depth_size[0].max(1) as f32, depth_size[1].max(1) as f32],
         vec_size: [vectors_size[0].max(1) as f32, vectors_size[1].max(1) as f32],
         mvec_scale,
+        held: [now, before].map(|f| f32::from(u8::from(f.is_some_and(|f| f.1)))),
+        car,
+        picture_size: [picture_desc.Width.max(1) as f32, picture_desc.Height.max(1) as f32],
+        lean: now.map_or([0.0; 2], |n| n.2),
+        lean_before: before.map_or([0.0; 2], |b| b.2),
         unused: [0.0; 2],
     };
     let slot = pass.next_slot % FIELD_SLOTS;
     pass.next_slot = pass.next_slot.wrapping_add(1);
-    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 4 + i) as usize) * (pass.step as usize) };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 4) * u64::from(pass.step) };
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 6 + i) as usize) * (pass.step as usize) };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 6) * u64::from(pass.step) };
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                // The stencil is a depth texture's second plane.
+                PlaneSlice: u32::from(matches!(format, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT)),
+                ..Default::default()
+            },
+        },
     };
     let uav = |format: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
@@ -3382,9 +3932,15 @@ pub(crate) fn record_aligned_inputs(
     unsafe {
         host.device.CreateShaderResourceView(depth, Some(&srv(field_depth_srv(depth_fmt))), cpu(0));
         host.device.CreateShaderResourceView(vectors, Some(&srv(vectors_srv)), cpu(1));
-        host.device.CreateUnorderedAccessView(&depth_out, None, Some(&uav(DXGI_FORMAT_R32_FLOAT)), cpu(2));
-        host.device.CreateUnorderedAccessView(&vectors_to, None, Some(&uav(vectors_out)), cpu(3));
+        match kinds {
+            Some(format) => host.device.CreateShaderResourceView(depth, Some(&srv(format)), cpu(2)),
+            None => host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(DXGI_FORMAT_R8G8_UINT)), cpu(2)),
+        }
+        host.device.CreateShaderResourceView(picture, None, cpu(3));
+        host.device.CreateUnorderedAccessView(&depth_out, None, Some(&uav(DXGI_FORMAT_R32_FLOAT)), cpu(4));
+        host.device.CreateUnorderedAccessView(&vectors_to, None, Some(&uav(vectors_out)), cpu(5));
         list.ResourceBarrier(&[
+            transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, FIELD_REST),
             transition(&depth_out, FIELD_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&vectors_to, FIELD_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
@@ -3395,6 +3951,7 @@ pub(crate) fn record_aligned_inputs(
         list.SetPipelineState(&pass.pso);
         list.Dispatch(across.div_ceil(8), down.div_ceil(8), 1);
         list.ResourceBarrier(&[
+            transition(picture, FIELD_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(&depth_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, FIELD_REST),
             transition(&vectors_to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, FIELD_REST),
         ]);
@@ -3415,6 +3972,14 @@ pub(crate) fn record_aligned_inputs(
 // and cameras whose projections cover that wider picture; its output's middle is
 // the frame. What the margin brings in is a reflection of the picture's own edge,
 // not what is really there, and it has the edge's texture in place of streaks.
+//
+// A reflection is still seen for what it is where the ground has a pattern: it moves against
+// the picture. So of the warped picture only what came from the frame itself is shown: where
+// an edge is uncovered, the warp is eased off towards it, over eight times the uncovered
+// strip's width, and at the edge itself the picture's own edge is shown. The picture is
+// stretched there by a fifth at the most while the camera turns, and nothing in it is made up.
+// Frame generation's depth and motion vectors are given the same easing (`ALIGN_HLSL`).
+// `LARP_FRAME_WARP_EDGE_HOLD=0` shows the margin as before.
 
 /// The margin on each side, in the output's pixels (`LARP_FRAME_WARP_EDGE_PAD`,
 /// 0 for none; 96 by default).
@@ -3454,6 +4019,213 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Whether the warp is eased off towards an edge it uncovers (`LARP_FRAME_WARP_EDGE_HOLD`,
+/// 0 for no; yes by default).
+fn edge_hold() -> bool {
+    static HOLD: OnceLock<bool> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let on = std::env::var("LARP_FRAME_WARP_EDGE_HOLD")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true);
+        tracing::info!(on, "frame warp: the warp is eased off towards an edge it uncovers (LARP_FRAME_WARP_EDGE_HOLD)");
+        on
+    })
+}
+
+/// A turn of the camera as a mapping of the picture, and the same held at the edges. A turn
+/// moves a point the same way at any depth, so one 3x3 matrix says it for the whole picture.
+const HOLD_HLSL: &str = r#"
+float3x3 turn_rows(float4 r0, float4 r1, float4 r2, float4 r3) {
+    return float3x3(r0.xyw, r1.xyw, 0.5 * r2.xyw + r3.xyw);
+}
+
+float3x3 turn_of(float4x4 m) {
+    return turn_rows(m[0], m[1], m[2], m[3]);
+}
+
+// The inverse, but for its scale and sign, which `turned` takes out.
+float3x3 turn_inverse(float3x3 m) {
+    float3 a = cross(m[1], m[2]);
+    float3 b = cross(m[2], m[0]);
+    float3 c = cross(m[0], m[1]);
+    float s = dot(m[0], a) < 0.0 ? -1.0 : 1.0;
+    return transpose(float3x3(a, b, c)) * s;
+}
+
+float3x3 turn_back(float4x4 m) {
+    return turn_inverse(turn_of(m));
+}
+
+float2 turned(float3x3 m, float2 uv) {
+    float3 c = mul(float3(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0), m);
+    return c.z > 1e-9 ? float2(c.x / c.z * 0.5 + 0.5, 0.5 - c.y / c.z * 0.5) : uv;
+}
+
+// The ground's own way to the side in the line `y` (`Lean`): `lean` for each height below a line.
+float leaning(float2 lean, float y) {
+    return lean.x * max(0.0, y - lean.y);
+}
+
+// The place shown at `uv`, the ground's own way taken back; and the other way round.
+float2 turned_from(float3x3 back, float2 uv, float2 lean) {
+    return turned(back, uv) - float2(leaning(lean, uv.y), 0.0);
+}
+
+float2 turned_to(float3x3 forth, float2 uv, float2 lean) {
+    float2 q = turned(forth, uv);
+    return q + float2(leaning(lean, q.y), 0.0);
+}
+
+// How much of a strip `over` wide is taken back `away` from the edge.
+float eased(float away, float over) {
+    float t = saturate(1.0 - away / max(0.05, 8.0 * over));
+    return over * t * t * (3.0 - 2.0 * t);
+}
+
+// What the hold takes off the place `back` reads for the shown point `q`.
+float2 hold_at(float3x3 back, float2 q, float2 lean) {
+    float left = max(0.0, -turned_from(back, float2(0.0, q.y), lean).x);
+    float right = max(0.0, turned_from(back, float2(1.0, q.y), lean).x - 1.0);
+    float top = max(0.0, -turned(back, float2(q.x, 0.0)).y);
+    float bottom = max(0.0, turned(back, float2(q.x, 1.0)).y - 1.0);
+    return float2(eased(1.0 - q.x, right) - eased(q.x, left), eased(1.0 - q.y, bottom) - eased(q.y, top));
+}
+
+// The point of the rendered picture shown at `q`: never outside it.
+float2 held_source(float3x3 back, float2 q, float2 lean) {
+    return saturate(turned_from(back, q, lean) - hold_at(back, q, lean));
+}
+
+// Where a point of the rendered picture is shown; the easing is undone in four rounds, each
+// of which leaves a fifth of the error at the most.
+float2 held_shown(float3x3 forth, float2 s, float2 lean) {
+    float3x3 back = turn_inverse(forth);
+    float2 q = turned_to(forth, s, lean);
+    for (uint i = 0u; i < 4u; i++) {
+        q = turned_to(forth, s + hold_at(back, q, lean), lean);
+    }
+    return q;
+}
+"#;
+
+/// The middle of the padded warp's output, held at the edges. It reads the warped picture, not
+/// the rendered one, so what the hold does not move stays as the warp made it, to the bit.
+const HELD_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    float4 g_back[4];
+    float2 g_inv_size;
+    float2 g_size;
+    uint g_pad;
+    uint3 g_cb_pad;
+};
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_out : register(u0);
+
+float4 weights(float f) {
+    return float4(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f),
+        f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
+}
+
+// The warped picture at `pos` (its pixels), by a Catmull-Rom filter held within the four
+// nearest pixels, so that no edge rings.
+float4 sharp(float2 pos) {
+    float2 base = floor(pos - 0.5);
+    float2 f = pos - 0.5 - base;
+    float4 wx = weights(f.x);
+    float4 wy = weights(f.y);
+    float4 sum = 0.0;
+    float4 least = 1e30;
+    float4 most = -1e30;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            float4 c = g_src.Load(int3(int2(base) + int2(x - 1, y - 1) + int(g_pad), 0));
+            sum += c * (wx[x] * wy[y]);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                least = min(least, c);
+                most = max(most, c);
+            }
+        }
+    }
+    return clamp(sum, least, most);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (any(float2(id.xy) >= g_size)) {
+        return;
+    }
+    float3x3 back = turn_rows(g_back[0], g_back[1], g_back[2], g_back[3]);
+    float2 pos = float2(id.xy) + 0.5;
+    float2 uv = pos * g_inv_size;
+    float2 off = hold_at(back, uv, float2(0.0, 0.0));
+    if (all(abs(off * g_size) < 0.01)) {
+        g_out[id.xy] = g_src.Load(int3(int2(id.xy) + int(g_pad), 0));
+        return;
+    }
+    // The warped picture shows the held point where the warp alone has it.
+    float2 at = turned(turn_inverse(back), held_source(back, uv, float2(0.0, 0.0))) * g_size;
+    g_out[id.xy] = sharp(at);
+}
+"#;
+
+/// The rendered picture shifted (`shifted_view`), held at the edge the shift uncovers. Read
+/// straight from the picture, once.
+const SHIFT_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    float4 g_back[4];
+    float2 g_inv_size;
+    float2 g_size;
+    float2 g_lean;
+    uint2 g_unused;
+};
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_out : register(u0);
+
+float4 weights(float f) {
+    return float4(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f),
+        f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
+}
+
+// The picture at `pos` (its pixels), by a Catmull-Rom filter held within the four nearest
+// pixels, so that no edge rings.
+float4 sharp(float2 pos) {
+    float2 base = floor(pos - 0.5);
+    float2 f = pos - 0.5 - base;
+    float4 wx = weights(f.x);
+    float4 wy = weights(f.y);
+    int2 last = int2(g_size) - 1;
+    float4 sum = 0.0;
+    float4 least = 1e30;
+    float4 most = -1e30;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            float4 c = g_src.Load(int3(clamp(int2(base) + int2(x - 1, y - 1), int2(0, 0), last), 0));
+            sum += c * (wx[x] * wy[y]);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                least = min(least, c);
+                most = max(most, c);
+            }
+        }
+    }
+    return clamp(sum, least, most);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (any(float2(id.xy) >= g_size)) {
+        return;
+    }
+    float2 pos = float2(id.xy) + 0.5;
+    float3x3 back = turn_rows(g_back[0], g_back[1], g_back[2], g_back[3]);
+    float2 at = held_source(back, pos * g_inv_size, g_lean) * g_size;
+    // A line that does not move up or down is read as it is, without the filter's rounding.
+    if (abs(at.y - pos.y) < 0.01) {
+        at.y = pos.y;
+    }
+    g_out[id.xy] = sharp(at);
+}
+"#;
+
 const PAD_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 const PAD_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -3473,6 +4245,9 @@ struct Padded {
 struct PadState {
     pass: Option<FieldPass>,
     failed: bool,
+    hold: Option<FieldPass>,
+    hold_failed: bool,
+    shift: Option<FieldPass>,
     made: Option<Padded>,
     key: ([u32; 2], [u32; 2], DXGI_FORMAT, u32),
     /// Earlier sizes' textures: lists still in flight may read them.
@@ -3489,6 +4264,9 @@ fn pad_state() -> &'static Mutex<PadState> {
         Mutex::new(PadState {
             pass: None,
             failed: false,
+            hold: None,
+            hold_failed: false,
+            shift: None,
             made: None,
             key: ([0; 2], [0; 2], DXGI_FORMAT_UNKNOWN, 0),
             kept: Vec::new(),
@@ -3669,6 +4447,131 @@ fn record_padded_inputs(
         pad: made.pad,
         scale: made.scale,
     })
+}
+
+/// Records on `list` the padded warp's middle into `output`, held at the edges the warp
+/// uncovers. `back` is the target camera's clip space to the rendered one's, of a warp that
+/// only turned the camera. Both textures are in `UNORDERED_ACCESS` before and after. `false`:
+/// nothing was recorded (the setting, or the pass was not made).
+fn record_held_output(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    padded: &Padded,
+    output: &ID3D12Resource,
+    out_size: [u32; 2],
+    color_fmt: DXGI_FORMAT,
+    back: &[f32; 16],
+) -> bool {
+    if !edge_hold() {
+        return false;
+    }
+    let mut state = pad_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.hold_failed {
+        return false;
+    }
+    if state.hold.is_none() {
+        match FieldPass::new(&host.device, &[HOLD_HLSL, HELD_HLSL].concat()) {
+            Ok(pass) => state.hold = Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame warp: the pass that holds the warp at the edges was not made; the mirrored margin is shown");
+                println!("frame warp     the pass that holds the warp at the edges was not made ({e}); the mirrored margin is shown");
+                state.hold_failed = true;
+                return false;
+            }
+        }
+    }
+    let Some(pass) = state.hold.as_mut() else { return false };
+    let cb = TurnCb {
+        back: *back,
+        inv_size: [1.0 / out_size[0].max(1) as f32, 1.0 / out_size[1].max(1) as f32],
+        size: [out_size[0] as f32, out_size[1] as f32],
+        tag: padded.pad,
+        pad: [0; 3],
+    };
+    let slot = pass.next_slot % FIELD_SLOTS;
+    pass.next_slot = pass.next_slot.wrapping_add(1);
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 2 + i) as usize) * (pass.step as usize) };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 2) * u64::from(pass.step) };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: uav_compatible_format(color_fmt),
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+    };
+    // SAFETY: an open list of ours; live resources in the states said; descriptors of a ring
+    // slot of our own heap.
+    unsafe {
+        host.device.CreateShaderResourceView(&padded.out, None, cpu(0));
+        host.device.CreateUnorderedAccessView(output, None, Some(&uav), cpu(1));
+        list.ResourceBarrier(&[transition(&padded.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PAD_REST)]);
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRoot32BitConstants(0, (size_of::<TurnCb>() / 4) as u32, (&raw const cb).cast(), 0);
+        list.SetComputeRootDescriptorTable(1, gpu);
+        list.SetPipelineState(&pass.pso);
+        list.Dispatch(out_size[0].div_ceil(8), out_size[1].div_ceil(8), 1);
+        list.ResourceBarrier(&[transition(&padded.out, PAD_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+    }
+    true
+}
+
+/// Records on `list` the picture `color` shifted into `output`, held at the edge the shift
+/// uncovers, and its ground by `lean` beside. `back` is the target camera's clip space to the
+/// rendered one's. `color` is in
+/// `NON_PIXEL_SHADER_RESOURCE` and `output` in `UNORDERED_ACCESS`, before and after. `false`:
+/// nothing was recorded, its pass was not made.
+#[allow(clippy::too_many_arguments)]
+fn record_shift(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    color: &ID3D12Resource,
+    output: &ID3D12Resource,
+    out_size: [u32; 2],
+    color_fmt: DXGI_FORMAT,
+    back: &[f32; 16],
+    lean: Lean,
+) -> bool {
+    let mut state = pad_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.shift.is_none() {
+        match FieldPass::new(&host.device, &[HOLD_HLSL, SHIFT_HLSL].concat()) {
+            Ok(pass) => state.shift = Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame warp: the pass that shifts the picture was not made; the turn is warped instead");
+                println!("frame warp     the pass that shifts the picture was not made ({e}); the turn is warped instead");
+                SHIFT_FAILED.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
+    }
+    let Some(pass) = state.shift.as_mut() else { return false };
+    let cb = TurnCb {
+        back: *back,
+        inv_size: [1.0 / out_size[0].max(1) as f32, 1.0 / out_size[1].max(1) as f32],
+        size: [out_size[0] as f32, out_size[1] as f32],
+        tag: lean.constants()[0].to_bits(),
+        pad: [lean.constants()[1].to_bits(), 0, 0],
+    };
+    let slot = pass.next_slot % FIELD_SLOTS;
+    pass.next_slot = pass.next_slot.wrapping_add(1);
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 2 + i) as usize) * (pass.step as usize) };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 2) * u64::from(pass.step) };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: uav_compatible_format(color_fmt),
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+    };
+    // SAFETY: an open list of ours; live resources in the states said; descriptors of a ring
+    // slot of our own heap.
+    unsafe {
+        host.device.CreateShaderResourceView(color, None, cpu(0));
+        host.device.CreateUnorderedAccessView(output, None, Some(&uav), cpu(1));
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRoot32BitConstants(0, (size_of::<TurnCb>() / 4) as u32, (&raw const cb).cast(), 0);
+        list.SetComputeRootDescriptorTable(1, gpu);
+        list.SetPipelineState(&pass.pso);
+        list.Dispatch(out_size[0].div_ceil(8), out_size[1].div_ceil(8), 1);
+    }
+    true
 }
 
 /// Records on `list` the copy of the padded warp's middle into `output`, which is

@@ -1417,14 +1417,14 @@ impl LiveStore {
 // A missing file interrupts the sequence. Two equal reads debounce editor saves
 // without relying on timestamp granularity or file length.
 #[derive(Default)]
-struct BindingWatch {
+pub(crate) struct BindingWatch {
     revision: u64,
     previous: Option<String>,
-    pending: bool,
+    pub(crate) pending: bool,
 }
 
 impl BindingWatch {
-    fn observe(&mut self, revision: u64, text: Option<String>) -> Option<&str> {
+    pub(crate) fn observe(&mut self, revision: u64, text: Option<String>) -> Option<&str> {
         // A quick external undo can match the previous poll even though an
         // in-game save changed the live settings in between.
         if revision != self.revision || text != self.previous {
@@ -2904,6 +2904,9 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             return Some(1);
         }
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+    if message == wm::WM_MOUSEWHEEL && MENU_OPEN.load(Relaxed) {
+        crate::settings::menu_wheel(i32::from((wparam >> 16) as u16 as i16));
     }
     if !enabled() {
         return None;

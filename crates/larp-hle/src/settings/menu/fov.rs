@@ -64,6 +64,10 @@ impl Slider {
             dragging: false,
         }
     }
+
+    pub(super) fn option(&self) -> usize {
+        self.option
+    }
 }
 
 fn preview(s: &mut State, o: usize, index: usize) {
@@ -100,7 +104,9 @@ pub(super) fn adjust(s: &mut State, o: usize, index: usize, act: u32) {
     }
 }
 
-fn cursor() -> Option<[f32; 2]> {
+/// Where the mouse is in the window, 0 to 1 each way; none outside this
+/// process's foreground window.
+pub(super) fn cursor() -> Option<[f32; 2]> {
     let mut pid = 0;
     let mut point = POINT::default();
     let mut rect = RECT::default();

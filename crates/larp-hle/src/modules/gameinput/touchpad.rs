@@ -9,9 +9,11 @@
 //! - DualShock 4 Bluetooth `0x11`: count at byte `35` (up to 4), 9-byte packets from `36` (`1920 x 943`).
 //!
 //! Configured by `LARP_DS_TOUCHPAD`:
-//! - `0` / `off`: disable capacitive touchpad features (physical click stays `VIEW`).
+//! - `0` / `off` (default, as on the PS5): disable capacitive touchpad features (physical click
+//!   stays `VIEW`).
 //! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only.
-//! - `on` / `1` / `auto` (default): world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
+//! - `swipes`: the gameplay D-pad swipes only.
+//! - `on` / `1` / `auto`: world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
 //! - `split`: everything in `on`, plus clicking the right half of the touchpad sends `MENU` while
 //!   clicking the left half (or clicking without touch) sends `VIEW`.
 
@@ -55,17 +57,18 @@ const SWIPE_COOLDOWN: Duration = Duration::from_millis(150);
 pub(super) enum TouchpadMode {
     Off,
     MapOnly,
+    SwipesOnly,
     Full,
     Split,
 }
 
 impl TouchpadMode {
     pub(super) fn map_enabled(self) -> bool {
-        !matches!(self, Self::Off)
+        !matches!(self, Self::Off | Self::SwipesOnly)
     }
 
     pub(super) fn swipes_enabled(self) -> bool {
-        matches!(self, Self::Full | Self::Split)
+        matches!(self, Self::SwipesOnly | Self::Full | Self::Split)
     }
 
     pub(super) fn split_click(self) -> bool {
@@ -75,9 +78,10 @@ impl TouchpadMode {
 
 pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     let Some(val) = raw.map(str::trim) else {
-        return TouchpadMode::Full;
+        return TouchpadMode::Off;
     };
-    if val == "0"
+    if val.is_empty()
+        || val == "0"
         || val.eq_ignore_ascii_case("off")
         || val.eq_ignore_ascii_case("false")
         || val.eq_ignore_ascii_case("no")
@@ -87,6 +91,9 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     if val.eq_ignore_ascii_case("map") {
         return TouchpadMode::MapOnly;
     }
+    if val.eq_ignore_ascii_case("swipes") {
+        return TouchpadMode::SwipesOnly;
+    }
     if val.eq_ignore_ascii_case("split") {
         return TouchpadMode::Split;
     }
@@ -94,9 +101,27 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
 }
 
 pub(super) fn mode() -> TouchpadMode {
+    match super::options::chosen(larp_game::settings::ControllerOption::Touchpad) {
+        Some(0.0) => return TouchpadMode::Off,
+        Some(1.0) => return TouchpadMode::MapOnly,
+        Some(3.0) => return TouchpadMode::SwipesOnly,
+        Some(_) => return TouchpadMode::Full,
+        None => {}
+    }
     static MODE: LazyLock<TouchpadMode> =
         LazyLock::new(|| parse_mode(std::env::var("LARP_DS_TOUCHPAD").ok().as_deref()));
     *MODE
+}
+
+/// The menu's Touchpad Sensitivity: 1 unless chosen.
+fn speed() -> f32 {
+    super::options::chosen(larp_game::settings::ControllerOption::TouchSpeed).map_or(1.0, |v| v.clamp(0.1, 5.0))
+}
+
+/// How much of the usual way a swipe has to go: less when more sensitive, but
+/// never so little that a resting thumb does it.
+fn swipe_share(speed: f32) -> f32 {
+    (1.0 / speed).clamp(0.5, 1.6)
 }
 
 /// One active capacitive finger contact decoded from a 4-byte Sony touch point.
@@ -289,6 +314,8 @@ pub(super) struct TouchpadTracker {
     pinch: Option<PinchState>,
     swipe: Option<SwipeState>,
     cooldown_until: Option<Instant>,
+    /// The sensitivity; `None` is the menu's.
+    speed: Option<f32>,
 }
 
 impl TouchpadTracker {
@@ -404,6 +431,7 @@ impl TouchpadTracker {
     }
 
     fn handle_map_pan(&mut self, frame: TouchFrame, pt: TouchPoint, out: &mut TouchOutput) {
+        let speed = self.speed.unwrap_or_else(speed);
         let w = f32::from(frame.width.saturating_sub(1).max(1));
         let h = f32::from(frame.height.saturating_sub(1).max(1));
         match self.pan.as_mut() {
@@ -415,16 +443,16 @@ impl TouchpadTracker {
                         pan.engaged = true;
                         pan.last_x = pt.x;
                         pan.last_y = pt.y;
-                        out.map_pan[0] += dx * MAP_PAN_SCALE;
-                        out.map_pan[1] += dy * MAP_PAN_SCALE;
+                        out.map_pan[0] += dx * MAP_PAN_SCALE * speed;
+                        out.map_pan[1] += dy * MAP_PAN_SCALE * speed;
                     }
                 } else {
                     let dx = (f32::from(pt.x) - f32::from(pan.last_x)) / w;
                     let dy = (f32::from(pt.y) - f32::from(pan.last_y)) / h;
                     pan.last_x = pt.x;
                     pan.last_y = pt.y;
-                    out.map_pan[0] += dx * MAP_PAN_SCALE;
-                    out.map_pan[1] += dy * MAP_PAN_SCALE;
+                    out.map_pan[0] += dx * MAP_PAN_SCALE * speed;
+                    out.map_pan[1] += dy * MAP_PAN_SCALE * speed;
                 }
             }
             _ => {
@@ -447,6 +475,7 @@ impl TouchpadTracker {
         p1: TouchPoint,
         out: &mut TouchOutput,
     ) {
+        let speed = self.speed.unwrap_or_else(speed);
         let scale = f32::from(frame.width.saturating_sub(1).max(1));
         let dist = ((f32::from(p1.x) - f32::from(p0.x)) / scale)
             .hypot((f32::from(p1.y) - f32::from(p0.y)) / scale);
@@ -457,12 +486,12 @@ impl TouchpadTracker {
                     if delta.abs() >= PINCH_DEADZONE {
                         pinch.engaged = true;
                         pinch.last_dist = dist;
-                        pinch.wheel_accum += delta * PINCH_WHEEL_SCALE;
+                        pinch.wheel_accum += delta * PINCH_WHEEL_SCALE * speed;
                     }
                 } else {
                     let delta = dist - pinch.last_dist;
                     pinch.last_dist = dist;
-                    pinch.wheel_accum += delta * PINCH_WHEEL_SCALE;
+                    pinch.wheel_accum += delta * PINCH_WHEEL_SCALE * speed;
                 }
                 let emit = pinch.wheel_accum.trunc() as i32;
                 if emit.abs() >= PINCH_WHEEL_MIN_STEP {
@@ -489,6 +518,7 @@ impl TouchpadTracker {
         now: Instant,
         out: &mut TouchOutput,
     ) {
+        let speed = self.speed.unwrap_or_else(speed);
         let w = f32::from(frame.width.saturating_sub(1).max(1));
         let h = f32::from(frame.height.saturating_sub(1).max(1));
         match self.swipe.as_mut() {
@@ -507,9 +537,9 @@ impl TouchpadTracker {
                 let dy = (f32::from(pt.y) - f32::from(swipe.start_y)) / h;
                 let adx = dx.abs();
                 let ady = dy.abs();
-                let button = if adx >= SWIPE_MIN_X && adx >= ady * SWIPE_AXIS_RATIO {
+                let button = if adx >= SWIPE_MIN_X * swipe_share(speed) && adx >= ady * SWIPE_AXIS_RATIO {
                     if dx > 0.0 { RIGHT } else { LEFT }
-                } else if ady >= SWIPE_MIN_Y && ady >= adx * SWIPE_AXIS_RATIO {
+                } else if ady >= SWIPE_MIN_Y * swipe_share(speed) && ady >= adx * SWIPE_AXIS_RATIO {
                     if dy < 0.0 { UP } else { DOWN }
                 } else {
                     0
@@ -575,14 +605,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_mode_handles_all_values_and_defaults_to_full() {
-        assert_eq!(parse_mode(None), TouchpadMode::Full);
-        assert_eq!(parse_mode(Some("")), TouchpadMode::Full);
+    fn parse_mode_handles_all_values_and_defaults_to_off() {
+        assert_eq!(parse_mode(None), TouchpadMode::Off);
+        assert_eq!(parse_mode(Some("")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("auto")), TouchpadMode::Full);
         assert_eq!(parse_mode(Some("1")), TouchpadMode::Full);
         assert_eq!(parse_mode(Some(" 0 ")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("OFF")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("map")), TouchpadMode::MapOnly);
+        assert_eq!(parse_mode(Some("Swipes")), TouchpadMode::SwipesOnly);
         assert_eq!(parse_mode(Some("Split")), TouchpadMode::Split);
     }
 
@@ -859,6 +890,27 @@ mod tests {
     }
 
     #[test]
+    fn sensitivity_scales_the_map_and_shortens_swipes() {
+        let t0 = Instant::now();
+        let at = |points: [Option<(u8, u16, u16)>; 2]| parse_report(Sony::DualSense, &ds_usb_report(points[0], points[1]), false);
+        let run = |speed, map, from, to| {
+            let mut tracker = TouchpadTracker { speed: Some(speed), last_map_open: map, ..Default::default() };
+            tracker.update(TouchpadMode::Full, &at(from), false, map, false, t0);
+            tracker.update(TouchpadMode::Full, &at(to), false, map, false, t0 + Duration::from_millis(50))
+        };
+        let drag = |speed| run(speed, true, [Some((1, 500, 500)), None], [Some((1, 884, 500)), None]).map_pan[0];
+        assert!((drag(3.0) / drag(1.0) - 3.0).abs() < 0.01 && (drag(0.3) / drag(1.0) - 0.3).abs() < 0.01);
+        let spread = |speed| {
+            run(speed, true, [Some((1, 800, 540)), Some((2, 1120, 540))], [Some((1, 600, 540)), Some((2, 1320, 540))]).map_zoom
+        };
+        assert!(spread(2.4) > 2 * spread(1.0) && spread(0.45) * 2 < spread(1.0) && spread(0.45) > 0);
+        // A fifth of the pad is a swipe only when more sensitive; a tenth never is.
+        let swipe = |speed, to| run(speed, false, [Some((1, 500, 500)), None], [Some((1, to, 500)), None]).pulse_buttons;
+        assert_eq!((swipe(1.0, 884), swipe(3.0, 884), swipe(3.0, 692)), (0, RIGHT, 0));
+        assert_eq!((swipe(1.0, 1150), swipe(0.3, 1150)), (RIGHT, 0));
+    }
+
+    #[test]
     fn split_click_latches_right_half_as_menu_and_left_half_as_view() {
         let mut tracker = TouchpadTracker::new();
         let t0 = Instant::now();
@@ -878,6 +930,25 @@ mod tests {
 
         // Full mode never redirects click to MENU even on the right half.
         assert!(!tracker.update(TouchpadMode::Full, &right, true, false, false, t0).click_as_menu);
+    }
+
+    #[test]
+    fn swipes_alone_leave_the_map_be() {
+        let touch = |x: u16| parse_report(Sony::DualSense, &ds_usb_report(Some((1, x, 500)), None), false);
+        let lifted = parse_report(Sony::DualSense, &ds_usb_report(None, None), false);
+        let t0 = Instant::now();
+        for (map, mode, pans, pulse) in [
+            (true, TouchpadMode::SwipesOnly, false, 0),
+            (true, TouchpadMode::Full, true, 0),
+            (false, TouchpadMode::SwipesOnly, false, RIGHT),
+            (false, TouchpadMode::MapOnly, false, 0),
+        ] {
+            let mut tracker = TouchpadTracker::new();
+            tracker.update(mode, &lifted, false, map, false, t0);
+            tracker.update(mode, &touch(400), false, map, false, t0);
+            let out = tracker.update(mode, &touch(1400), false, map, false, t0 + Duration::from_millis(80));
+            assert_eq!((out.map_pan != [0.0; 2], out.pulse_buttons), (pans, pulse), "{mode:?}, map {map}");
+        }
     }
 
     #[test]

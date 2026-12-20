@@ -277,6 +277,7 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    larp_hle::settings::watch();
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -327,6 +328,8 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
+    crate::lod::install(image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::frame_warp_ahead(&hash, image.base());

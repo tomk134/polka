@@ -1,0 +1,104 @@
+//! `LARP_TREE_FIX` (VODKA #1826's tree fix, game build 1.0.2.1). Instanced vegetation (trees,
+//! bushes, grass clumps, rocks) is drawn by entity batches, and each batch takes its distances
+//! from its own map definition: the batch init (title+0x5290580, `(batch, def, archetype,
+//! flags, 0)`) converts def+0x60 (the batch's LOD distance) and def+0x168 (its instances' draw
+//! distance). Past that distance the title draws a flat stand-in or nothing. The init is
+//! detoured and both values are multiplied by the variable's value (1.5 to 4) before it runs.
+//! The site's first bytes are compared first; a build whose bytes differ is left alone.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+const BATCH_INIT: usize = 0x529_0580;
+/// `push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 38h`:
+/// the four two-byte pushes are displaced.
+const BATCH_HEAD: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38];
+const BATCH_DISPLACED: usize = 8;
+const DEF_LOD: usize = 0x60;
+const DEF_INSTANCES: usize = 0x168;
+
+static BATCH_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static TREE_FIX_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Definitions already scaled, with the distance they were left at: a batch made again from
+/// the same definition is not scaled twice; a definition loaded again at the same address
+/// (its distance the title's again) is.
+static DONE: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+extern "system" fn batch_init(batch: usize, def: usize, archetype: usize, flags: u32, extra: usize) -> u64 {
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, usize, usize, u32, usize) -> u64 =
+        unsafe { std::mem::transmute(BATCH_ORIGINAL.load(Ordering::Acquire)) };
+    if def != 0 {
+        // SAFETY: the definition the title passes; read and written as the init reads it.
+        unsafe { scale_batch_def(def) };
+    }
+    original(batch, def, archetype, flags, extra)
+}
+
+/// # Safety
+/// `def` is a batch definition the title passes to the batch init.
+unsafe fn scale_batch_def(def: usize) {
+    // SAFETY: by contract.
+    unsafe {
+        let lod_at = (def + DEF_LOD) as *mut f32;
+        let lod = std::ptr::read(lod_at);
+        if !(lod.is_finite() && lod > 0.0) {
+            return;
+        }
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = done.get_or_insert_with(HashMap::new);
+        if map.get(&def) == Some(&lod.to_bits()) {
+            return;
+        }
+        let scale = f32::from_bits(TREE_FIX_SCALE.load(Ordering::Relaxed));
+        // The batch keeps its distance as a u16.
+        let new_lod = (lod * scale).min(65000.0);
+        std::ptr::write(lod_at, new_lod);
+        let at = (def + DEF_INSTANCES) as *mut f32;
+        let instances = std::ptr::read(at);
+        if instances.is_finite() && instances > 0.0 {
+            std::ptr::write(at, (instances * scale).min(65000.0));
+        }
+        map.insert(def, new_lod.to_bits());
+        drop(done);
+        let n = BATCHES.fetch_add(1, Ordering::Relaxed);
+        if n < 3 || (n + 1).is_power_of_two() {
+            tracing::info!(
+                "lod: tree_fix: {} batches scaled (latest: lod {lod} -> {new_lod} m, instances {instances} -> {} m)",
+                n + 1,
+                instances * scale
+            );
+        }
+    }
+}
+
+/// Detours the batch init in the image at `base` when `LARP_TREE_FIX` asks. Call before the
+/// title runs.
+pub fn install(base: usize) {
+    let Ok(text) = std::env::var("LARP_TREE_FIX") else { return };
+    let scale = match text.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 1.0 => v.min(4.0),
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!("lod: LARP_TREE_FIX={text:?} is not a number ({error}); tree_fix does nothing");
+            return;
+        }
+    };
+    TREE_FIX_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+    // SAFETY: inside the mapped image; read before anything is written.
+    let head = unsafe { std::slice::from_raw_parts((base + BATCH_INIT) as *const u8, BATCH_HEAD.len()) };
+    if head != BATCH_HEAD {
+        tracing::warn!("lod: the batch init is not at title+{BATCH_INIT:#x} in this build; tree_fix does nothing");
+        return;
+    }
+    // SAFETY: the function's head (compared above; four whole push instructions, no branch or
+    // RIP-relative operand); the hook has its signature; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + BATCH_INIT, &BATCH_HEAD[..BATCH_DISPLACED], &[], batch_init as *const () as usize, &BATCH_ORIGINAL)
+    } {
+        Ok(()) => tracing::info!("lod: tree_fix: batch init at title+{BATCH_INIT:#x} detoured; batch distances x{scale}"),
+        Err(e) => tracing::warn!("lod: tree_fix: batch init at title+{BATCH_INIT:#x} not detoured: {e}"),
+    }
+}

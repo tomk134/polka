@@ -28,19 +28,24 @@
 
 mod file;
 mod menu;
+mod sync;
+mod turn;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, ControllerOption, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
+pub(crate) use menu::look::from_pad;
+pub(crate) use menu::mouse::wheel as menu_wheel;
+pub use sync::watch;
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, input,
     input_with_keys,
 };
 
@@ -141,6 +146,20 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: [`asking`]
+/// runs every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the layer asked for, as f32 bits (`0` = nothing
+/// asked): the title's LOD start-up stores 1.0 over it and a subsystem init
+/// 0.0, so [`lod_scale_once`] puts the asked value back (VODKA #292).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (`0` until installed).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// The most the hold asks for: holding 4 fills the title's tile heap and
+/// it stops (VODKA #292's report).
+const LOD_HOLD_MOST: f64 = 2.0;
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
@@ -315,10 +334,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralRenderingLighting
+        | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingSkinDetail
+        | Target::NeuralRenderingPart(_)
+        | Target::NeuralRenderingShow
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
-        | Target::PerfAlerts => None,
+        | Target::PerfAlerts
+        | Target::Controller(_)
+        | Target::MenuStyle
+        | Target::MenuTransparency
+        | Target::MenuText => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -368,6 +396,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingLighting => larp_gpu::dlss::nr::ask_lighting(value),
+        Target::NeuralRenderingDetail => larp_gpu::dlss::nr::ask_detail(value),
+        Target::NeuralRenderingSkinDetail => larp_gpu::dlss::nr::ask_skin_detail(value),
+        Target::NeuralRenderingPart(part) => larp_gpu::dlss::nr::ask_part(part as usize, value),
+        Target::NeuralRenderingShow => larp_gpu::dlss::nr::ask_show(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -391,6 +424,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
+        Target::Controller(option) => crate::modules::gameinput::options::set(option, value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -398,6 +432,8 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        // Read from the options as the menu is drawn.
+        Target::MenuStyle | Target::MenuTransparency | Target::MenuText => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -426,7 +462,13 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering
+        | Target::NeuralRenderingScale
+        | Target::NeuralRenderingLighting
+        | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingSkinDetail
+        | Target::NeuralRenderingPart(_)
+        | Target::NeuralRenderingShow => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -441,11 +483,24 @@ fn ours_status(def: &Setting) -> String {
                 "Stick response inactive on this build. Your choices are saved.".into()
             }
         }
+        Target::Controller(ControllerOption::TriggerStrength) => match crate::modules::gameinput::trigger_strength_default() {
+            10 => String::new(),
+            0 => "Default: the launcher's Trigger Strength, off.".into(),
+            level => format!("Default: the launcher's Trigger Strength, {level} here."),
+        },
+        Target::Controller(ControllerOption::LightBarColor) if crate::modules::gameinput::light_bar_fixed() => {
+            "Default: the launcher's light bar color, over the police lights too.".into()
+        }
+        Target::Controller(ControllerOption::Gyro) => crate::mouselook::gyro_status().into(),
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::Controller(_)
+        | Target::MenuStyle
+        | Target::MenuTransparency
+        | Target::MenuText
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -476,7 +531,10 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
         file.sync_all()?;
         drop(file);
         if read_settings(path)?.as_deref() != previous {
-            return Err(std::io::Error::other("settings.ini changed while saving"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "settings.ini changed while saving",
+            ));
         }
         std::fs::rename(&new, path)
     })();
@@ -494,15 +552,24 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
-    let previous = read_settings(path)?;
-    let mut pending = match &previous {
-        Some(text) => file::File::parse(text),
-        None => file::File::parse(&file.text()),
-    };
-    pending.set(def.key, value, def.page);
-    save(path, previous.as_deref(), &pending.text())?;
-    *file = pending;
-    Ok(())
+    let _turn = turn::turn();
+    let mut tries = 0;
+    loop {
+        let previous = read_settings(path)?;
+        let mut pending = match &previous {
+            Some(text) => file::File::parse(text),
+            None => file::File::parse(&file.text()),
+        };
+        pending.set(def.key, value, def.page);
+        tries += 1;
+        match save(path, previous.as_deref(), &pending.text()) {
+            // The launcher saved in between: the choice goes into that file.
+            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy && tries < 4 => continue,
+            result => result?,
+        }
+        *file = pending;
+        return Ok(());
+    }
 }
 
 /// Offline translation needs the same screen effects as gameplay before
@@ -698,6 +765,7 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -706,6 +774,74 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked ([`asking`] runs every
+/// frame).
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The world LOD scale this run holds, `None` for the title's own.
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v.min(LOD_HOLD_MOST) as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// What the `lod_scale` field of `block` asks the world LOD scale to be,
+/// when the layer put it there (the option itself, or `draw_scale` scaling
+/// the title's own value); `None` leaves the title's own value alone.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn lod_asked(block: *const u8, opts: &[Opt], draw_scaled: bool) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    if o.written().is_none() && !draw_scaled {
+        return None;
+    }
+    // SAFETY: the caller's block.
+    unsafe { get(block, o.def.target) }.filter(|v| *v > 0.0)
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image (stored before the
+    // title ran): a f32, read and written as the u32 the title stores.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// One hold of the title's world LOD scale: what the layer asked for is put
+/// back whenever the title has replaced it. Called every frame from
+/// [`asking`], or from a thread's loop when that is not hooked.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    let n = LOD_SAID.load(Ordering::Relaxed);
+    if n < 16 {
+        LOD_SAID.store(n + 1, Ordering::Relaxed);
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -854,6 +990,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingLighting
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingPart(_)
+            | Target::NeuralRenderingShow
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -870,7 +1011,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::Controller(_)
+            | Target::MenuStyle
+            | Target::MenuTransparency
+            | Target::MenuText => None,
         }
     }
 }
@@ -904,6 +1049,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingLighting
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingPart(_)
+            | Target::NeuralRenderingShow
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -920,7 +1070,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::Controller(_)
+            | Target::MenuStyle
+            | Target::MenuTransparency
+            | Target::MenuText => {}
         }
     }
 }
@@ -1059,6 +1213,9 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // The world LOD scale's hold (VODKA #292): what this block asks.
+    // SAFETY: the caller's block.
+    lod_want(unsafe { lod_asked(block, &s.opts, draw_scale.is_some()) });
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
@@ -1192,17 +1349,31 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// Writes the UI overlay plane fields (`uiOverlay` +0x638 and `uiResolution`
+/// +0x63C, +0x640) for a settled non-zero output size `run`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_ui_plane(block: *mut u8, run: (u32, u32)) {
+    match run {
+        (0, _) | (_, 0) => {}
+        _ => unsafe {
+            write(block, 0x638, Kind::Bool, 1.0);
+            write(block, 0x63C, Kind::U32, 3840.0);
+            write(block, 0x640, Kind::U32, 2160.0);
+        },
+    }
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
-/// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
-/// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// planes over (`larp_gpu` planes stretches each over the window). Keeping it
+/// on at 3840x2160 too (matched by `apps/larp` hooks' `backbuffer_budget`)
+/// ensures the scene plane stays HUD-less at 4K so Reflex 2 Frame Warp and
+/// DLSS-G never warp or interpolate the HUD/minimap. `larp-ultrawide` reads
+/// this layer's detour of the settings apply as a fork that forces 3840x2160
+/// here, and maps its UI from that size. The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -1232,15 +1403,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
-        match *run {
-            (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
-                write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
-            }
-        }
+        apply_ui_plane(block, *run);
     }
 }
 
@@ -1277,6 +1440,7 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    lod_scale_once();
     if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
@@ -1339,6 +1503,11 @@ pub unsafe fn asking(manager: usize) {
         let scale = draw_scale_value(&s.opts);
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
+    }
+    if given.iter().any(|g| g.starts_with("lod_scale=") || g.starts_with("draw_scale=")) {
+        let draw_scaled = draw_scale_value(&s.opts).is_some();
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        lod_want(unsafe { lod_asked(block, &s.opts, draw_scaled) });
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1799,7 +1968,7 @@ mod tests {
         }
 
         let path = std::env::temp_dir().join(format!("larp-perf-alerts-{}.ini", std::process::id()));
-        let text = "[picture]\nperf_alerts = always\n; keep\n";
+        let text = "[picture]\nmenu_style = classic\nperf_alerts = always\n; keep\n";
         fs::write(&path, text).unwrap();
         load(path.clone());
         assert_eq!(advisor::mode(), Mode::Always);
@@ -1856,7 +2025,7 @@ mod tests {
         };
 
         let path = std::env::temp_dir().join(format!("larp-panel-{}.ini", std::process::id()));
-        let text = "[picture]\nfirst_person_fov = 91\npanel_scale = 75%\n";
+        let text = "[picture]\nmenu_style = classic\nfirst_person_fov = 91\npanel_scale = 75%\n";
         fs::write(&path, text).unwrap();
         load(path.clone());
         let press = |action| {
@@ -2127,6 +2296,26 @@ mod tests {
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
         assert_eq!(parse(def, "unknown"), None);
+    }
+
+    #[test]
+    fn ui_layout_keeps_separate_4k_ui_plane_enabled_at_4k_output() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        unsafe {
+            apply_ui_plane(b, (0, 0));
+            assert_eq!(read(b, 0x638, Kind::Bool), 0.0);
+
+            for size in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                write(b, 0x638, Kind::Bool, 0.0);
+                write(b, 0x63C, Kind::U32, 0.0);
+                write(b, 0x640, Kind::U32, 0.0);
+                apply_ui_plane(b, size);
+                assert_eq!(read(b, 0x638, Kind::Bool), 1.0, "{size:?}");
+                assert_eq!(read(b, 0x63C, Kind::U32), 3840.0, "{size:?}");
+                assert_eq!(read(b, 0x640, Kind::U32), 2160.0, "{size:?}");
+            }
+        }
     }
 
     #[test]

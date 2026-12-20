@@ -88,7 +88,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -106,7 +106,7 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 /// between the lists that use them: the two they are shown from, a copy
 /// where a picture has the window's size and nothing lies over it, a draw
 /// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
+pub(crate) const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 /// The state our copies of the planes over the picture are in between the
@@ -538,6 +538,8 @@ struct Inputs {
     // An NR activation and its dispatch. Zero means NR was inactive.
     serial: u64,
     nr_epoch: u64,
+    /// What each pixel's surface is, for neural rendering (`crate::rr::take_surface`).
+    surface: Option<ID3D12Resource>,
 }
 
 /// A slot with no references outside the pool is safe to write again.
@@ -647,7 +649,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -750,6 +752,8 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // Taken whatever follows: none may be left for a later frame.
+    let surface = crate::rr::take_surface();
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
@@ -823,6 +827,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         consumed: crate::framewarp::snapshot_consumed(),
         serial,
         nr_epoch,
+        surface,
     };
     let warp = crate::framewarp::active().then(|| {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
@@ -970,6 +975,10 @@ pub(crate) struct NrInputs {
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) reset: bool,
     pub(crate) depth_inverted: bool,
+    /// The depth's two plane distances, in either order.
+    pub(crate) planes: [f32; 2],
+    /// What each pixel's surface is, where Ray Reconstruction had its guides.
+    pub(crate) surface: Option<ID3D12Resource>,
     /// Which dispatch they are of ([`Inputs::serial`]).
     pub(crate) serial: u64,
     /// The share of the copies: kept until the list that names them has
@@ -999,6 +1008,8 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
             vectors_scale: i.vectors_scale,
             reset: i.reset,
             depth_inverted: i.depth_inverted,
+            planes: i.planes,
+            surface: i.surface.clone(),
             serial: i.serial,
             hold: Box::new(i.copies.clone()),
         })
@@ -2310,6 +2321,45 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// Whether DLSS-G is given the title's interface alone, where the title has it in planes of its own
+/// `over` its picture: it lays it over each picture it generates, in place of finding it from the
+/// picture with and without it, where a bright line behind it bends its edges (VODKA #1286).
+/// `LARP_FRAME_GENERATION_UI=0` leaves it out. Not for a back buffer of two bits of alpha.
+fn ui_apart(over: &[Over], format: DXGI_FORMAT) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_FRAME_GENERATION_UI").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    let apart = on && !over.is_empty() && matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(on, planes = over.len(), format = format.0, apart,
+            "DLSS frame generation: the interface given apart from the picture (LARP_FRAME_GENERATION_UI)");
+    }
+    apart
+}
+
+/// The depth between two surfaces from which DLSS-G takes them for two objects, in its units: one over
+/// the depth, which is the distance over the camera's near one. NVIDIA's 40 of them are metres where
+/// the near distance is large, and a car and the road close behind it can then be one object, its outline
+/// carried along with the road. In metres here (`LARP_FG_SEPARATION`, 1; 0 leaves NVIDIA's).
+fn object_separation(near: f32) -> f32 {
+    const STREAMLINE: f32 = 40.0;
+    static METRES: OnceLock<f32> = OnceLock::new();
+    let metres = *METRES.get_or_init(|| {
+        std::env::var("LARP_FG_SEPARATION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0)
+    });
+    let units = if metres > 0.0 && near > 0.0 { (metres / near).min(STREAMLINE) } else { STREAMLINE };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(near, units, metres = units * near, streamline_metres = STREAMLINE * near,
+            "DLSS frame generation: depth between two objects (LARP_FG_SEPARATION)");
+    }
+    units
+}
+
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each. Its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -2321,7 +2371,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2433,6 +2483,7 @@ fn streamline_frame(
     constants.aspect = view.aspect;
     constants.depth_inverted = u8::from(inputs.depth_inverted);
     constants.camera_motion_included = 1;
+    constants.min_relative_linear_depth_object_separation = object_separation(view.near);
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
@@ -2456,6 +2507,8 @@ fn streamline_frame(
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let mut distortion: Option<ID3D12Resource> = None;
     let mut aligned: Option<(ID3D12Resource, ID3D12Resource)> = None;
+    let ui_wanted = hudless.is_some() && ui_apart(over, format);
+    let mut ui: Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> = None;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -2509,6 +2562,7 @@ fn streamline_frame(
                             &view,
                             constants.mvec_scale,
                             reset,
+                            &shown.texture,
                         );
                     }
                     if crate::framewarp::with_fg_active() && !crate::framewarp::fg_align_active() {
@@ -2532,6 +2586,17 @@ fn streamline_frame(
                     }
                 }
             }
+        }
+        if ui_wanted {
+            let (mut read, mut unread) = (Vec::new(), Vec::new());
+            for plane in over {
+                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                read.extend(there);
+                unread.extend(from);
+            }
+            crate::barriers::record_textures(list, &read);
+            ui = crate::planes::ui_alone(host, list, window, format, over);
+            crate::barriers::record_textures(list, &unread);
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         let (tag_depth, tag_vectors) = match &aligned {
@@ -2562,6 +2627,11 @@ fn streamline_frame(
                     state: INPUT_REST.0 as u32,
                     extent: extent((window[0] / 2).max(1), (window[1] / 2).max(1)),
                 }),
+                ui.as_ref().map(|(ui, _)| crate::streamline::Tag {
+                    texture: ui,
+                    state: PICTURE_REST.0 as u32,
+                    extent: extent(window[0], window[1]),
+                }),
             )
         };
         tagged = tag_with(distortion.as_ref());
@@ -2573,7 +2643,7 @@ fn streamline_frame(
         }
     });
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone(), distortion, aligned)));
+    p.retire(Box::new((hudless, inputs.copies.clone(), distortion, aligned, ui)));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {

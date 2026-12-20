@@ -65,6 +65,19 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// How much its model changes light and colour
+    /// (`larp_gpu::dlss::nr::ask_lighting`): 0 to 2.
+    NeuralRenderingLighting,
+    /// How much it changes fine detail: reflections, contact shadows,
+    /// ambient occlusion (`larp_gpu::dlss::nr::ask_detail`): 0 to 2.
+    NeuralRenderingDetail,
+    /// How hard it works the skin's own detail (`larp_gpu::dlss::nr::ask_skin_detail`): 0 to 2.
+    NeuralRenderingSkinDetail,
+    /// How much of its change one kind of thing takes (`larp_gpu::dlss::nr::ask_part`): 0 to 2.
+    NeuralRenderingPart(NeuralPart),
+    /// Each pixel painted in the colour of what it counts as for those strengths
+    /// (`larp_gpu::dlss::nr::ask_show`): 0 off, 1 on.
+    NeuralRenderingShow,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -111,6 +124,45 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// One of the controller's options ([`ControllerOption`]): 0 off, 1 on
+    /// where it does not say otherwise.
+    Controller(ControllerOption),
+    /// The F10 menu's look: 0 the classic panel, 1 the new look.
+    MenuStyle,
+    /// How much of the game shows through the new look's background.
+    MenuTransparency,
+    /// The scale of the new look's text.
+    MenuText,
+}
+
+/// What has a strength of its own under DLSS 5 ([`Target::NeuralRenderingPart`]), in the
+/// order `larp_gpu::dlss::nr` holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeuralPart {
+    Skin,
+    Clothes,
+    Hair,
+    Eyes,
+    CarPaint,
+    Cars,
+    Inside,
+    Motion,
+    Plants,
+    Ground,
+    Rest,
+    Glowing,
+    Sky,
+    Metal,
+    Smooth,
+    Rough,
+    InShadow,
+    InLight,
+    Near,
+    Far,
+    Darkening,
+    Brightening,
+    Color,
+    Whole,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -133,6 +185,14 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingLighting => Some("100%"),
+            Target::NeuralRenderingDetail => Some("150%"),
+            Target::NeuralRenderingSkinDetail => Some("auto"),
+            Target::NeuralRenderingPart(
+                NeuralPart::Skin | NeuralPart::Clothes | NeuralPart::Hair | NeuralPart::Eyes,
+            ) => Some("5%"),
+            Target::NeuralRenderingPart(_) => Some("100%"),
+            Target::NeuralRenderingShow => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("on"),
@@ -146,7 +206,18 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
-            Target::ScreenEffect(_) => Some("on"),
+            Target::MenuStyle => Some("new"),
+            Target::MenuTransparency => Some("0%"),
+            Target::MenuText => Some("small"),
+            Target::Controller(ControllerOption::Connection) => Some("your file"),
+            Target::Controller(ControllerOption::BluetoothHaptics) => Some("your file"),
+            Target::Controller(ControllerOption::Touchpad) => Some("off"),
+            Target::Controller(ControllerOption::TouchInvert | ControllerOption::LimiterBrakes | ControllerOption::StrongerSide | ControllerOption::MuteButton | ControllerOption::LowBattery | ControllerOption::LeftPaddle | ControllerOption::RightPaddle | ControllerOption::LeftFn | ControllerOption::RightFn | ControllerOption::Gyro | ControllerOption::GyroInvert) => Some("off"),
+            Target::Controller(ControllerOption::LimiterSpeed) => Some("100%"),
+            Target::Controller(ControllerOption::TouchSpeed | ControllerOption::GyroSpeed) => Some("5"),
+            Target::Controller(ControllerOption::SpeakerVolume | ControllerOption::TriggerStrength) => Some("10"),
+            Target::Controller(ControllerOption::LightBarColor) => Some("off"),
+            Target::ScreenEffect(_) | Target::Controller(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
@@ -180,6 +251,11 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingLighting
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingPart(_)
+            | Target::NeuralRenderingShow
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -195,9 +271,81 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::Controller(_)
+            | Target::MenuStyle
+            | Target::MenuTransparency
+            | Target::MenuText => false,
         }
     }
+}
+
+/// An option of the PS5 build's menus for its controller, which the Xbox
+/// build has not ([`Target::Controller`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerOption {
+    /// Cars keep to the road's speed while R2 rests at its resistance point.
+    SpeedLimiter,
+    /// The light bar shows the title's colours (police pursuit).
+    LightBar,
+    /// Phone, calls, GPS and police radio play on the controller's speaker.
+    Speaker,
+    /// The police radio among them.
+    CopScanner,
+    /// How the pad's haptics and speaker reach it: 0 the cable while it is
+    /// in, 1 Bluetooth, 2 the cable alone.
+    Connection,
+    /// How strong the haptics are over Bluetooth: 1 is 100%.
+    BluetoothHaptics,
+    /// What fingers on the touchpad do: 0 nothing, 1 the map, 2 the map and
+    /// D-pad swipes, 3 the swipes alone.
+    Touchpad,
+    /// Whether the map goes along with a finger on the touchpad, rather than
+    /// the view: off unless chosen.
+    TouchInvert,
+    /// Whether the speed limiter keeps to the road's signs, a little faster than
+    /// the traffic, rather than to the route's speed and more with R2. On unless
+    /// turned off.
+    LimiterSigns,
+    /// The speed limiter's speed, of the road's: 1 unless chosen.
+    LimiterSpeed,
+    /// Whether the speed limiter brakes; the PS5's only takes the gas away.
+    /// Off unless chosen.
+    LimiterBrakes,
+    /// How much more the pad's sides are told apart than the title does: 0 not,
+    /// else the power the quieter one's share of the louder is raised to.
+    StrongerSide,
+    /// How far the touchpad moves the map and how short a swipe may be: 1 unless
+    /// chosen.
+    TouchSpeed,
+    /// The volume of the controller's speaker, as its report carries it: the
+    /// PS5's own, the loudest there is, unless chosen.
+    SpeakerVolume,
+    /// What a press of the mute button mutes: 0 nothing, 1 the controller's
+    /// speaker. Nothing unless chosen.
+    MuteButton,
+    /// Whether a low battery flashes the light bar and shows a note: off unless
+    /// chosen.
+    LowBattery,
+    /// How strong the adaptive triggers are: 10 as the title has them, 0 off.
+    /// The launcher's choice, else 10, unless chosen.
+    TriggerStrength,
+    /// The light bar's colour while the title does not light it: 1 to 7, in the
+    /// menu's order. Off, or the launcher's, unless chosen.
+    LightBarColor,
+    /// The pad button each back button of a DualSense Edge presses: 1 to 16, in
+    /// the menu's order. None unless chosen.
+    LeftPaddle,
+    RightPaddle,
+    LeftFn,
+    RightFn,
+    /// When the pad's motion sensor turns the camera: 0 never, 1 while aiming on
+    /// foot, 2 always. Never unless chosen.
+    Gyro,
+    /// How far it turns the camera, of the pad's own turn: 1 unless chosen.
+    GyroSpeed,
+    /// Whether it goes up for down: off unless chosen.
+    GyroInvert,
 }
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
@@ -314,6 +462,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The DualSense's options.
+    Controller,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -378,6 +528,20 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// The steps of DLSS 5's strengths.
+const NEURAL_STRENGTHS: &[Choice] = &[
+    c("0%", 0.0),
+    c("5%", 0.05),
+    c("10%", 0.1),
+    c("25%", 0.25),
+    c("50%", 0.5),
+    c("75%", 0.75),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("200%", 2.0),
+];
+
 // Keep the INI text and the slider's numeric steps identical.
 macro_rules! numbers {
     ($($angle:literal),+ $(,)?) => {
@@ -412,6 +576,13 @@ const PANEL_SCALES: &[Choice] = &[
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+
+/// The pad buttons a back button can press.
+const PAD_BUTTONS: &[Choice] = &[
+    c("off", 0.0), c("cross", 1.0), c("circle", 2.0), c("square", 3.0), c("triangle", 4.0), c("L1", 5.0),
+    c("R1", 6.0), c("L2", 7.0), c("R2", 8.0), c("L3", 9.0), c("R3", 10.0), c("d-pad up", 11.0),
+    c("d-pad down", 12.0), c("d-pad left", 13.0), c("d-pad right", 14.0), c("options", 15.0), c("touchpad click", 16.0),
+];
 
 const STICK_SCALES: &[Choice] = &[
     c("25%", 0.25),
@@ -689,6 +860,286 @@ pub const SETTINGS: &[Setting] = &[
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_strength",
+        page: Page::Picture,
+        label: "DLSS 5 overall strength",
+        about: "How much of DLSS 5 the whole picture takes. 0% is the game's own picture. Every strength below comes on top of this one.",
+        target: Target::NeuralRenderingPart(NeuralPart::Whole),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_lighting",
+        page: Page::Picture,
+        label: "DLSS 5 lighting",
+        about: "How much DLSS 5 changes light and colour. 0% keeps the game's own lighting.",
+        target: Target::NeuralRenderingLighting,
+        choices: &[c("0%", 0.0), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_detail",
+        page: Page::Picture,
+        label: "DLSS 5 reflections and shadows",
+        about: "How much DLSS 5 changes fine detail: reflections, contact shadows and the shade in corners.",
+        target: Target::NeuralRenderingDetail,
+        choices: &[c("0%", 0.0), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_shadows",
+        page: Page::Picture,
+        label: "DLSS 5 shadows",
+        about: "How much DLSS 5 may darken: the shadows and shade it adds. 0% keeps only what it makes lighter.",
+        target: Target::NeuralRenderingPart(NeuralPart::Darkening),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_highlights",
+        page: Page::Picture,
+        label: "DLSS 5 light and shine",
+        about: "How much DLSS 5 may lighten: the light, glow and reflections it adds. 0% keeps only what it makes darker.",
+        target: Target::NeuralRenderingPart(NeuralPart::Brightening),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_color",
+        page: Page::Picture,
+        label: "DLSS 5 color",
+        about: "How much DLSS 5 may shift colors. 0% changes only how light or dark things are.",
+        target: Target::NeuralRenderingPart(NeuralPart::Color),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_skin",
+        page: Page::Picture,
+        label: "Skin",
+        about: "How much of DLSS 5 skin takes. 0% leaves it as the game draws it. Telling skin from clothes needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Skin),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_skin_detail",
+        page: Page::Picture,
+        label: "Skin detail",
+        about: "How hard DLSS 5 works on pores and wrinkles. It shows only as far as the Skin strength lets it through.",
+        target: Target::NeuralRenderingSkinDetail,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_clothes",
+        page: Page::Picture,
+        label: "Clothes",
+        about: "How much of DLSS 5 clothes, shoes and what people wear take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Clothes),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_hair",
+        page: Page::Picture,
+        label: "Hair",
+        about: "How much of DLSS 5 hair and beards take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Hair),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_eyes",
+        page: Page::Picture,
+        label: "Eyes",
+        about: "How much of DLSS 5 eyes take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Eyes),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_people_in_cars",
+        page: Page::Picture,
+        label: "People inside cars",
+        about: "How much of DLSS 5 people seen inside a car take, as a share of what the car takes.",
+        target: Target::NeuralRenderingPart(NeuralPart::Inside),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_car_paint",
+        page: Page::Picture,
+        label: "Car paint",
+        about: "How much of DLSS 5 the paint of cars takes. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::CarPaint),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_cars",
+        page: Page::Picture,
+        label: "Glass, wheels, rest of cars",
+        about: "How much of DLSS 5 the rest of a car takes: glass, wheels, trim and inside.",
+        target: Target::NeuralRenderingPart(NeuralPart::Cars),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_plants",
+        page: Page::Picture,
+        label: "Trees and plants",
+        about: "How much of DLSS 5 trees, bushes and grass take.",
+        target: Target::NeuralRenderingPart(NeuralPart::Plants),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_ground",
+        page: Page::Picture,
+        label: "Roads and ground",
+        about: "How much of DLSS 5 roads, sidewalks, floors and sand take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Ground),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_buildings",
+        page: Page::Picture,
+        label: "Buildings and objects",
+        about: "How much of DLSS 5 everything else takes: buildings, walls, street furniture, props.",
+        target: Target::NeuralRenderingPart(NeuralPart::Rest),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_lights",
+        page: Page::Picture,
+        label: "Lights and glowing signs",
+        about: "How much of DLSS 5 lamps, neon, screens and glowing signs take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Glowing),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_sky",
+        page: Page::Picture,
+        label: "Sky",
+        about: "How much of DLSS 5 the sky takes.",
+        target: Target::NeuralRenderingPart(NeuralPart::Sky),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_metal",
+        page: Page::Picture,
+        label: "Metal",
+        about: "Comes on top of the strengths above, on everything but people. 100% changes nothing. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Metal),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_shiny",
+        page: Page::Picture,
+        label: "Shiny and wet surfaces",
+        about: "Glass, polish, puddles. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Smooth),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_rough",
+        page: Page::Picture,
+        label: "Rough surfaces",
+        about: "Concrete, asphalt, bark. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Rough),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_in_shadow",
+        page: Page::Picture,
+        label: "Places in shadow",
+        about: "Comes on top of the strengths above wherever little light falls. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::InShadow),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_in_light",
+        page: Page::Picture,
+        label: "Places in bright light",
+        about: "Comes on top of the strengths above wherever bright light falls. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::InLight),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_near",
+        page: Page::Picture,
+        label: "Close by (under 10 m)",
+        about: "Comes on top of the strengths above for what is near the camera. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::Near),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_far",
+        page: Page::Picture,
+        label: "Far away (over 100 m)",
+        about: "Comes on top of the strengths above for what is far from the camera. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::Far),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_motion",
+        page: Page::Picture,
+        label: "Calm fast movement",
+        about: "Keeps the road clean at speed: what moves fast takes the light of DLSS 5 but not its detail. 0% turns that off.",
+        target: Target::NeuralRenderingPart(NeuralPart::Motion),
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_show",
+        page: Page::Picture,
+        label: "Show what counts as what",
+        about: "Skin red, clothes blue, hair purple, eyes white, paint orange, cars yellow, plants green, ground brown, lights cyan, in cars dark green.",
+        target: Target::NeuralRenderingShow,
+        choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
     },
@@ -1065,6 +1516,309 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "menu_style",
+        page: Page::Picture,
+        label: "Menu style",
+        about: "The look of this menu: new, as GTA VI's own settings are laid out, or the classic text panel.",
+        target: Target::MenuStyle,
+        choices: &[c("classic", 0.0), c("new", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "menu_transparency",
+        page: Page::Picture,
+        label: "Menu transparency",
+        about: "How much of the game shows through the new menu's background. Its text stays solid.",
+        target: Target::MenuTransparency,
+        choices: &[
+            c("0%", 0.0), c("10%", 0.1), c("20%", 0.2), c("30%", 0.3), c("40%", 0.4), c("50%", 0.5), c("60%", 0.6),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "menu_text",
+        page: Page::Picture,
+        label: "Menu text size",
+        about: "The size of the new menu's text.",
+        target: Target::MenuText,
+        choices: &[c("small", 1.0), c("medium", 1.12), c("large", 1.25), c("extra large", 1.4)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speed_limiter",
+        page: Page::Controller,
+        label: "Adaptive Speed Limiter",
+        about: "DualSense: holding R2 at its resistance point keeps a car at the road's speed.",
+        target: Target::Controller(ControllerOption::SpeedLimiter),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_limiter_speed",
+        page: Page::Controller,
+        label: "Limiter Speed",
+        about: "How fast the limiter goes: 100% is its own speed.",
+        target: Target::Controller(ControllerOption::LimiterSpeed),
+        choices: &[
+            c("80%", 0.8), c("85%", 0.85), c("90%", 0.9), c("95%", 0.95), c("100%", 1.0), c("105%", 1.05),
+            c("110%", 1.1), c("115%", 1.15), c("120%", 1.2), c("125%", 1.25), c("130%", 1.3),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_limiter_signs",
+        page: Page::Controller,
+        label: "Limiter Follows Signs",
+        about: "On: it keeps to the speed limit signs, close to the traffic. Off: it goes faster the more you press R2.",
+        target: Target::Controller(ControllerOption::LimiterSigns),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_limiter_brakes",
+        page: Page::Controller,
+        label: "Limiter Brakes",
+        about: "Not on PS5. On: the limiter brakes down to a lower limit. Off: the car rolls down to it.",
+        target: Target::Controller(ControllerOption::LimiterBrakes),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar",
+        page: Page::Controller,
+        label: "Light Bar Effect",
+        about: "Police lights on the light bar. Turn this off to keep your Light Bar Color on all the time.",
+        target: Target::Controller(ControllerOption::LightBar),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_color",
+        page: Page::Controller,
+        label: "Light Bar Color",
+        about: "Not on PS5. The light bar's color while the police are not chasing you.",
+        target: Target::Controller(ControllerOption::LightBarColor),
+        choices: &[
+            c("blue", 1.0), c("red", 2.0), c("amber", 3.0), c("magenta", 4.0), c("green", 5.0), c("purple", 6.0),
+            c("white", 7.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker",
+        page: Page::Controller,
+        label: "Controller Speaker",
+        about: "DualSense: phone, calls, GPS and cop radio on its speaker. Not with headphones in it.",
+        target: Target::Controller(ControllerOption::Speaker),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker_volume",
+        page: Page::Controller,
+        label: "Controller Speaker Volume",
+        about: "DualSense: how loud its speaker is, 1 to 10. Needs Controller Speaker on.",
+        target: Target::Controller(ControllerOption::SpeakerVolume),
+        choices: &[
+            c("1", 64.0), c("2", 68.0), c("3", 72.0), c("4", 76.0), c("5", 80.0), c("6", 84.0), c("7", 88.0),
+            c("8", 92.0), c("9", 96.0), c("10", 100.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_mute_button",
+        page: Page::Controller,
+        label: "Mute Button",
+        about: "DualSense: a press moves its speaker's sounds to the normal output, or back. Lit while muted.",
+        target: Target::Controller(ControllerOption::MuteButton),
+        choices: &[c("off", 0.0), c("controller speaker", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_cop_scanner",
+        page: Page::Controller,
+        label: "Controller Cop Scanner",
+        about: "DualSense: the cop scanner plays on the controller. Needs Controller Speaker on.",
+        target: Target::Controller(ControllerOption::CopScanner),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_connection",
+        page: Page::Controller,
+        label: "Controller Connection",
+        about: "Auto: the cable while it is in, else Bluetooth. Bluetooth: always wireless. USB: no haptics or speaker sound without the cable.",
+        target: Target::Controller(ControllerOption::Connection),
+        choices: &[c("auto", 0.0), c("bluetooth", 1.0), c("usb", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_bluetooth_haptics",
+        page: Page::Controller,
+        label: "Bluetooth Haptics Strength",
+        about: "How strong the haptics feel over Bluetooth, 1 to 10. Default: dualsense-bt-haptics.txt, else 4.",
+        target: Target::Controller(ControllerOption::BluetoothHaptics),
+        choices: &[
+            c("1", 0.5), c("2", 1.0), c("3", 1.5), c("4", 2.0), c("5", 2.5), c("6", 3.0), c("7", 3.5),
+            c("8", 4.0), c("9", 4.5), c("10", 5.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_strength",
+        page: Page::Controller,
+        label: "Trigger Strength",
+        about: "DualSense: how strong the adaptive triggers are. 10 is as on PS5. Weak effects change little.",
+        target: Target::Controller(ControllerOption::TriggerStrength),
+        choices: &[
+            c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+            c("8", 8.0), c("9", 9.0), c("10", 10.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_stronger_side",
+        page: Page::Controller,
+        label: "Stronger Side",
+        about: "Not on PS5. A crash or a scrape is felt more in the grip on the side the car was hit.",
+        target: Target::Controller(ControllerOption::StrongerSide),
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.5), c("high", 5.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_low_battery_warning",
+        page: Page::Controller,
+        label: "Low Battery Warning",
+        about: "Not on PS5. At 20% and at 10% the light bar flashes and a note shows on screen.",
+        target: Target::Controller(ControllerOption::LowBattery),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_left_paddle",
+        page: Page::Controller,
+        label: "Left Paddle",
+        about: "DualSense Edge only, untested: the button its left paddle also presses.",
+        target: Target::Controller(ControllerOption::LeftPaddle),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_right_paddle",
+        page: Page::Controller,
+        label: "Right Paddle",
+        about: "DualSense Edge only, untested: the button its right paddle also presses.",
+        target: Target::Controller(ControllerOption::RightPaddle),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_left_fn",
+        page: Page::Controller,
+        label: "Left Fn",
+        about: "DualSense Edge only, untested: the button its left Fn button also presses.",
+        target: Target::Controller(ControllerOption::LeftFn),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_right_fn",
+        page: Page::Controller,
+        label: "Right Fn",
+        about: "DualSense Edge only, untested: the button its right Fn button also presses.",
+        target: Target::Controller(ControllerOption::RightFn),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro",
+        page: Page::Controller,
+        label: "Gyro Aiming",
+        about: "Not on PS5. Turning the controller turns the camera. While aiming is L2 on foot. Restart the game the first time you turn this on.",
+        target: Target::Controller(ControllerOption::Gyro),
+        choices: &[c("off", 0.0), c("while aiming", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_sensitivity",
+        page: Page::Controller,
+        label: "Gyro Sensitivity",
+        about: "How far Gyro Aiming turns the camera, 1 to 10. At 5 it turns as far as the controller does.",
+        target: Target::Controller(ControllerOption::GyroSpeed),
+        choices: &[
+            c("1", 0.4), c("2", 0.55), c("3", 0.7), c("4", 0.85), c("5", 1.0), c("6", 1.3), c("7", 1.7),
+            c("8", 2.2), c("9", 2.8), c("10", 3.5),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_invert",
+        page: Page::Controller,
+        label: "Invert Gyro",
+        about: "On: with Gyro Aiming, tilting the controller up looks down, and down looks up.",
+        target: Target::Controller(ControllerOption::GyroInvert),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad",
+        page: Page::Controller,
+        label: "Touchpad",
+        about: "Not on PS5. One finger moves around the map, two zoom it. Swipes are D-pad presses outside the map.",
+        target: Target::Controller(ControllerOption::Touchpad),
+        choices: &[c("off", 0.0), c("map", 1.0), c("swipes", 3.0), c("map and swipes", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_sensitivity",
+        page: Page::Controller,
+        label: "Touchpad Sensitivity",
+        about: "How fast the touchpad moves and zooms the map, 1 to 10. Higher also takes shorter swipes.",
+        target: Target::Controller(ControllerOption::TouchSpeed),
+        choices: &[
+            c("1", 0.3), c("2", 0.45), c("3", 0.6), c("4", 0.8), c("5", 1.0), c("6", 1.25), c("7", 1.5),
+            c("8", 1.9), c("9", 2.4), c("10", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_invert",
+        page: Page::Controller,
+        label: "Invert Touchpad Map",
+        about: "Off: you move across the map the way your finger goes. On: your finger pulls the map along.",
+        target: Target::Controller(ControllerOption::TouchInvert),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1265,6 +2019,26 @@ mod tests {
             assert!(def.choices.iter().any(|c| c.text == default), "{key}");
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
+        }
+    }
+
+    #[test]
+    fn controller_options_are_live_on_their_own_page() {
+        let defs: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Controller(_))).collect();
+        assert_eq!(defs.len(), 25);
+        assert_eq!(defs.iter().filter(|s| s.choices == SWITCH).count(), 9);
+        for def in SETTINGS.iter().filter(|s| s.page == Page::Controller) {
+            assert!(matches!(def.target, Target::Controller(_)));
+        }
+        let haptics = defs.iter().find(|s| s.target == Target::Controller(ControllerOption::BluetoothHaptics)).unwrap();
+        for (level, choice) in (1..).zip(haptics.choices) {
+            assert_eq!((choice.text, choice.value), (level.to_string().as_str(), f64::from(level) / 2.0));
+        }
+        assert_eq!(haptics.choices.len(), 10);
+        for def in defs {
+            assert_eq!((def.page, def.when, def.env), (Page::Controller, When::Now, None));
+            assert!(def.target.layer_default().is_some() && !def.target.in_block() && !def.at_launch());
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
         }
     }
 

@@ -60,6 +60,10 @@ pub const SHADERS_SUSTAIN: Duration = Duration::from_secs(3);
 pub const RECOVER: Duration = Duration::from_secs(3);
 /// Time after recovery before the same problem can start sustaining again.
 pub const COOLDOWN: Duration = Duration::from_secs(180);
+/// A [`note`] shows this long.
+const NOTE_SHOWN: Duration = Duration::from_secs(8);
+/// A note that could not show for this long (an alert did) is dropped.
+const NOTE_STALE: Duration = Duration::from_secs(60);
 
 /// Streaming pressure (`crate::cardmem::pressure_level`) from which the
 /// card's memory is full: past the layer's target, distant textures thinned.
@@ -876,14 +880,70 @@ pub fn status() -> String {
     }
 }
 
+/// A note of something else than performance (the controller's battery).
+struct Note {
+    lines: [String; 2],
+    asked: Instant,
+    shown: Option<Instant>,
+}
+
+/// Shows `lines` for a while where the alerts do, whatever `perf_alerts` says.
+/// An alert goes first.
+pub fn note(lines: [String; 2]) {
+    let note = Note { lines, asked: Instant::now(), shown: None };
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).note = Some(note);
+}
+
+fn note_panel(lines: &[String; 2]) -> Panel {
+    let tones = [Tone::Rgb(super::warn_rgb()), Tone::Dim];
+    let columns = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0) as u16;
+    let rows = lines
+        .iter()
+        .zip(tones)
+        .map(|(text, tone)| Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.clone(), tone }] })
+        .collect();
+    Panel { columns, rows }
+}
+
 /// The worker's state, shared with [`hotkey`].
 struct Shared {
     alerts: Alerts,
+    note: Option<Note>,
     /// The banner given to the overlay last.
     drawn: Option<Panel>,
 }
 
-static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), drawn: None });
+static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), note: None, drawn: None });
+
+impl Shared {
+    /// What to show at `now`: an alert, else the note, else `bar`.
+    fn banner(&mut self, now: Instant, bar: Option<Panel>) -> Option<Panel> {
+        let over = |note: &Note| match note.shown {
+            Some(at) => now.saturating_duration_since(at) >= NOTE_SHOWN,
+            None => now.saturating_duration_since(note.asked) >= NOTE_STALE,
+        };
+        self.note.take_if(|note| over(note));
+        match &mut self.note {
+            Some(note) if self.alerts.shown.is_none() => {
+                note.shown.get_or_insert(now);
+                Some(note_panel(&note.lines))
+            }
+            _ => bar,
+        }
+    }
+
+    /// Gives the overlay `banner` if it is another than it has.
+    fn draw(&mut self, banner: Option<Panel>) {
+        if banner == self.drawn {
+            return;
+        }
+        match &banner {
+            Some(panel) => super::show_alert(panel.clone()),
+            None => super::hide_alert(),
+        }
+        self.drawn = banner;
+    }
+}
 
 /// [`DISMISS_KEY`] was pressed (`larp_hle`'s gameinput). Whether it did
 /// anything; if not the title keeps the key.
@@ -906,6 +966,7 @@ fn reset() {
     let drawn = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.alerts = Alerts::new();
+        state.note = None;
         state.drawn.take()
     };
     if drawn.is_some() {
@@ -971,9 +1032,8 @@ fn tick(now: Instant, fps: Option<f32>) {
         publish(None);
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.alerts.step(now, [None; KINDS.len()], mode);
-        if state.drawn.take().is_some() {
-            super::hide_alert();
-        }
+        let banner = state.banner(now, None);
+        state.draw(banner);
         return;
     }
     let sample = gather(fps);
@@ -982,16 +1042,10 @@ fn tick(now: Instant, fps: Option<f32>) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let previous = state.alerts.shown;
     state.alerts.step_sample(now, &sample, mode);
-    let banner = state.alerts.banner(mode, &diagnosis);
-    if banner == state.drawn {
-        return;
-    }
-    match &banner {
-        Some(panel) => super::show_alert(panel.clone()),
-        None => super::hide_alert(),
-    }
+    let bar = state.alerts.banner(mode, &diagnosis);
+    let banner = state.banner(now, bar);
+    state.draw(banner);
     let shown = state.alerts.shown;
-    state.drawn = banner;
     drop(state);
     if let Some(kind) = shown && shown != previous {
         if kind == AlertKind::Vram {
@@ -1032,6 +1086,29 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn a_note_shows_for_a_while_and_gives_way_to_an_alert() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let lines = ["LOW".to_owned(), "Charge it.".to_owned()];
+        let mut state = Shared { alerts: Alerts::new(), note: None, drawn: None };
+        let bar = || Some(bar_panel(&Diagnosis::Measuring));
+        let note = Some(note_panel(&lines));
+        assert_eq!((state.banner(start, None), state.banner(start, bar())), (None, bar()));
+        let mut ask = |state: &mut Shared| state.note = Some(Note { lines: lines.clone(), asked: start, shown: None });
+        ask(&mut state);
+        assert_eq!((state.banner(at(1), None), state.banner(at(8), bar())), (note.clone(), note.clone()));
+        assert_eq!(state.banner(at(9), bar()), bar());
+        // It waits for an alert, but not for long.
+        ask(&mut state);
+        state.alerts.shown = Some(AlertKind::Vram);
+        assert_eq!(state.banner(at(10), bar()), bar());
+        state.alerts.shown = None;
+        assert_eq!((state.banner(at(20), None), state.banner(at(28), None)), (note, None));
+        ask(&mut state);
+        assert_eq!(state.banner(at(60), None), None);
+    }
 
     #[test]
     fn config_stamp_waits_for_five_seconds_of_world_rendering() {

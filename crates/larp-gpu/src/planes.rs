@@ -299,3 +299,65 @@ pub(crate) fn record(
     }
     true
 }
+
+/// The interface alone, for DLSS-G to lay over the pictures it generates
+/// (`UIColorAndAlpha`): the title's planes `over` and the layer's panels
+/// (`crate::overlay`) drawn over nothing into a texture of `size` and the
+/// back buffer's `format`, premultiplied, 0 where there is no interface.
+/// Recorded on `list` with the planes readable by pixel shaders; left in
+/// [`crate::dlssfg::PICTURE_REST`]. One texture is kept and drawn again each
+/// frame (Streamline copies it at the tag): callers hold what is returned
+/// until `list` has run.
+pub(crate) fn ui_alone(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    over: &[crate::dlssfg::Over],
+) -> Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> {
+    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+    let rest = crate::dlssfg::PICTURE_REST;
+    let ui = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        match made.as_ref() {
+            Some((t, s, f)) if *s == size && *f == format.0 => t.clone(),
+            _ => {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                // The one made before lives on in the lists holding it.
+                let t = crate::dlssfg::texture(&desc, rest)?;
+                *made = Some((t.clone(), size, format.0));
+                t
+            }
+        }
+    };
+    let barrier = |from, to| crate::host::transition(&ui, from, to);
+    // SAFETY: an open list; `ui` is ours and lives while the caller holds it.
+    unsafe {
+        list.ResourceBarrier(&[barrier(rest, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        list.ClearRenderTargetView(host.rtv(0, Some(&ui), None), &[0.0; 4], None);
+    }
+    for plane in over {
+        record(host, list, &ui, size, format, &plane.0.texture, plane.1, true);
+    }
+    let mut state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let mut panels = None;
+    if crate::overlay::shown() {
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&[barrier(state, D3D12_RESOURCE_STATE_COPY_DEST)]) };
+        state = D3D12_RESOURCE_STATE_COPY_DEST;
+        panels = crate::overlay::record(host, list, &ui, format, size[0], size[1]);
+    }
+    // SAFETY: as above.
+    unsafe { list.ResourceBarrier(&[barrier(state, rest)]) };
+    Some((ui, panels))
+}

@@ -10,6 +10,7 @@ mod first_person_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod lod;
 mod mips;
 mod mods;
 mod pieces;
@@ -275,6 +276,19 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    // Windows display scaling (125%, 150%): without this the process is scaled by the
+    // system, and overlays drawn into the window come out the wrong size.
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+        }
+        // SAFETY: a plain Win32 call before any window exists; -4 is
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2. A refusal (already set by a manifest)
+        // changes nothing.
+        unsafe { SetProcessDpiAwarenessContext(-4) };
+    }
     larp_core::logging::init();
     larp_gpu::pipeline::install_mirror_resolve(include_bytes!(concat!(env!("OUT_DIR"), "/mirror_current.dxil")));
     struct LogFlushGuard;

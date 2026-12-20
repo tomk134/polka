@@ -20,7 +20,7 @@ $ps5 = [ordered]@{
     volumetrics_lighting_quality = 'medium'; volumetrics_raymarch_resolution_unclamped = 'on'
     water_lighting_quality = 'high'; water_simulation_quality = 'high'; water_surface_wave_sim_quality = 'high'
     weapon_max_texture_quality = 'medium'; map_msaa = 'on'; vrs_enabled = 'off'; timecycle_quality = 'medium'
-    bvh_quality = 'ultra'; rt_directional_shadows = 'low'; rt_lod_light_shadows = 'on'; rt_dynamic_shadows = 'on'
+    bvh_quality = 'ultra'; rt_directional_shadows = 'low'; rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'on'
     global_illumination_quality = 'high'; reflection_quality = 'high'; mirror_quality = 'high'
     directional_shadow_quality = 'high'; local_shadow_quality = 'high'; shadow_soft_shadows = 'high'
     directional_screen_space_shadow_quality = '2'

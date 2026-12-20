@@ -93,6 +93,26 @@ pub struct Panel {
     pub rows: Vec<Row>,
 }
 
+/// A picture ready to be blended over the frame: its size and its pixels
+/// (RGBA, the alpha not multiplied in).
+#[derive(Clone)]
+pub struct Painted {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: std::sync::Arc<Vec<[u8; 4]>>,
+}
+
+/// Gives the picture for an output of this size, or none (yet). Called at
+/// each present that has not drawn it.
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<Painted> + Send + Sync>;
+
+/// What a place shows: a panel of text, or a picture its owner painted.
+#[derive(Clone)]
+enum Content {
+    Panel(Panel),
+    Painted(Painter),
+}
+
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and,
@@ -114,7 +134,7 @@ const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Ale
 /// more at each show, over all places).
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    panel: Mutex<Option<(u64, Content)>>,
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
@@ -126,6 +146,10 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
+    put_content(place, Content::Panel(panel));
+}
+
+fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -149,6 +173,28 @@ fn take_away(place: Place) {
 /// one shown there.
 pub fn show(panel: Panel) {
     put(Place::Middle, panel);
+}
+
+static NO_BLENDING: AtomicBool = AtomicBool::new(false);
+static BLENDED: AtomicBool = AtomicBool::new(false);
+
+/// A painted picture was shown for long enough to be drawn: if none ever
+/// was, [`paints`] says so from now on.
+pub fn painted_for_long() {
+    if !BLENDED.load(Ordering::Relaxed) && !NO_BLENDING.swap(true, Ordering::Relaxed) {
+        tracing::warn!("overlay: the painted menu was never drawn; the classic one is shown from now on");
+    }
+}
+
+/// Whether painted pictures can be drawn, as far as was tried.
+pub fn paints() -> bool {
+    !NO_BLENDING.load(Ordering::Relaxed)
+}
+
+/// Shows what `painter` gives over the whole output from the next present
+/// on, see-through where it is, in place of the panel in the middle.
+pub fn show_painted(painter: Painter) {
+    put_content(Place::Middle, Content::Painted(painter));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -537,7 +583,10 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
         return None;
     }
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
-    slider_column(&guard.as_ref()?.1, output, cursor, dragging)
+    match &guard.as_ref()?.1 {
+        Content::Panel(panel) => slider_column(panel, output, cursor, dragging),
+        Content::Painted(_) => None,
+    }
 }
 
 fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<f32> {
@@ -818,7 +867,7 @@ pub(crate) unsafe fn encode_with_white(picture: &Picture, texel: Texel, to: *mut
 
 /// Snapshot the new panel under the same lock as its generation. Fitting,
 /// rasterizing and uploading all happen after releasing the lock.
-fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Content)> {
     let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
     let (number, panel) = panel.as_ref()?;
     (*number != drawn).then(|| (*number, panel.clone()))
@@ -827,6 +876,194 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
 pub(crate) use copy::record;
 use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
+/// A painted picture blended over the back buffer by each pixel's alpha:
+/// one triangle whose pixel shader reads the picture from an upload
+/// buffer. From LarpCity v1.3.1 (`overlay.rs`, after Darner's), GPL-3.0.
+mod blend {
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::s;
+
+    use crate::host::{Host, transition};
+
+    const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+ByteAddressBuffer picture : register(t0);
+static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+[RootSignature(RS)]
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+}
+[RootSignature(RS)]
+float4 shade(float4 at : SV_Position) : SV_Target {
+    // Kept inside the picture: helper lanes past its edge must not read
+    // outside the buffer (a root view has no bounds check).
+    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
+    uint word = picture.Load(p.y * pitch + p.x * 4);
+    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (linear_light != 0) {
+        float3 lo = c.rgb / 12.92;
+        float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
+        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
+    }
+    if (pq != 0) {
+        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
+        float3 q = pow(saturate(c.rgb), PQ_M1);
+        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
+    }
+    return c;
+}
+"#;
+
+    struct Pass {
+        root: ID3D12RootSignature,
+        vs: Vec<u8>,
+        ps: Vec<u8>,
+        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    }
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Pass {}
+    // SAFETY: as above.
+    unsafe impl Sync for Pass {}
+
+    fn pass(host: &Host) -> Option<&'static Pass> {
+        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+        PASS.get_or_init(|| {
+            let made = || -> windows::core::Result<Pass> {
+                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+                // SAFETY: the root signature is inside the pixel shader.
+                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+                Ok(Pass { root, vs, ps, made: Mutex::default() })
+            };
+            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
+        })
+        .as_ref()
+    }
+
+    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+            return p.clone();
+        }
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ZERO,
+            DestBlendAlpha: D3D12_BLEND_ONE,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: 0x7,
+            ..Default::default()
+        };
+        let mut formats = [DXGI_FORMAT(0); 8];
+        formats[0] = format;
+        // SAFETY: the description points at live data and never releases its pointer.
+        let p = unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&pass.root),
+                VS: code(&pass.vs[..]),
+                PS: code(&pass.ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
+        }
+        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
+        .ok();
+        made.push((format.0, p.clone()));
+        p
+    }
+
+    fn takes(format: DXGI_FORMAT) -> bool {
+        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
+            .contains(&format)
+    }
+
+    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
+    /// blended over `back` (a copy destination, left so) at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        if !takes(format) || at.0 >= width || at.1 >= height {
+            return false;
+        }
+        let made = pass(host).and_then(|pass| Some((pass, pipeline(host, pass, format)?)));
+        let Some((pass, pipeline)) = made else {
+            super::NO_BLENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        let rtv = host.rtv(0, Some(back), None);
+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let rect = RECT {
+            left: at.0 as i32,
+            top: at.1 as i32,
+            right: (at.0 + size.0).min(width) as i32,
+            bottom: (at.1 + size.1).min(height) as i32,
+        };
+        // SAFETY: an open list; live resources; the pass lives as long as the process.
+        unsafe {
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.SetGraphicsRootSignature(&pass.root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[rect]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        if !super::BLENDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(width = size.0, height = size.1, "overlay: first painted picture drawn");
+        }
+        true
+    }
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -834,7 +1071,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
+    use super::{Content, Look, PLACES, Painted, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -843,6 +1080,8 @@ mod copy {
     struct Drawn {
         output: Output,
         panel: Option<Prepared>,
+        /// `panel` holds RGBA rows to blend over the frame, not a texture.
+        blend: bool,
         number: u64,
         /// The panel of `number`, kept to fit it again when the room
         /// around it changes (the advisor's, [`Place::Alert`]).
@@ -1128,13 +1367,41 @@ mod copy {
         place: Place,
         room: Room,
     ) -> Option<(ID3D12Resource, [u32; 4])> {
-        let Output { width, height, .. } = output;
+        let Output { width, height, format, .. } = output;
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
             return record_prepared(list, back, width, height, place, room, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
+        // A painted picture for another output says nothing of this one.
+        if drawn.as_ref().is_some_and(|d| d.blend && d.output != output) {
+            *drawn = None;
+        }
+        let change = match changed_panel(place, drawn.as_ref().map_or(0, |d| d.number)) {
+            Some((number, Content::Painted(paint))) => {
+                // Until the new picture is painted the last one stays.
+                if let Some(painted) = paint(width, height) {
+                    *drawn = Some(Drawn {
+                        output,
+                        panel: prepare_painted(host, &painted),
+                        blend: true,
+                        number,
+                        source: Panel { columns: 0, rows: Vec::new() },
+                        room: Room::default(),
+                        look: None,
+                    });
+                } else if drawn.as_ref().is_some_and(|d| !d.blend) {
+                    *drawn = None;
+                }
+                return record_painted(host, list, back, format, width, height, drawn.as_ref()?);
+            }
+            Some((number, Content::Panel(panel))) => Some((number, panel)),
+            None => None,
+        };
+        if let Some(d) = drawn.as_ref().filter(|d| d.blend && change.is_none()) {
+            return record_painted(host, list, back, format, width, height, d);
+        }
+        let d = fit_panel(&mut drawn, place, output, room, |_| change)?;
         if d.panel.is_none() {
             // A panel that fits nowhere returns here until it, the output
             // or its room changes. A failed upload is tried again at the
@@ -1160,7 +1427,7 @@ mod copy {
         let number = drawn.as_ref().map_or(0, |d| d.number);
         if let Some((number, source)) = changed(number) {
             // Even an unrenderable replacement invalidates the old upload.
-            *drawn = Some(Drawn { output, panel: None, number, source, room, look: None });
+            *drawn = Some(Drawn { output, panel: None, blend: false, number, source, room, look: None });
         } else if drawn.as_ref().is_some_and(|d| d.output == output && d.room == room) {
             return drawn.as_mut();
         }
@@ -1184,6 +1451,49 @@ mod copy {
         d.room = room;
         d.look = look;
         Some(d)
+    }
+
+    /// The painted picture in an upload buffer of its own, rows close.
+    fn prepare_painted(host: &crate::host::Host, painted: &Painted) -> Option<Prepared> {
+        let (width, height) = (painted.width, painted.height);
+        if width == 0 || height == 0 || painted.pixels.len() != (width * height) as usize {
+            return None;
+        }
+        let pitch = width * 4;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(pitch) * u64::from(height))?;
+        // SAFETY: the new mapped buffer holds the picture's rows; nothing reads it yet.
+        unsafe { std::ptr::copy_nonoverlapping(painted.pixels.as_ptr().cast::<u8>(), data, painted.pixels.len() * 4) };
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: pitch,
+            },
+        };
+        Some(Prepared { buffer, footprint, inset: 0 })
+    }
+
+    /// The painted picture in `d`, blended over the middle of the output.
+    fn record_painted(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        d: &Drawn,
+    ) -> Option<(ID3D12Resource, [u32; 4])> {
+        let Prepared { buffer, footprint, .. } = d.panel.as_ref()?;
+        let f = footprint.Footprint;
+        if f.Width > width || f.Height > height {
+            return None;
+        }
+        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+            .then(|| (buffer.clone(), [at.0, at.1, f.Width, f.Height]))
     }
 
     /// Records the copy of `panel` at `place`; the buffer copied from, and

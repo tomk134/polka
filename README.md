@@ -12,7 +12,15 @@ What is different:
 - **PS5 Pro profile**: `scripts/ps5pro.ps1` (also in the release zip) sets the game's own quality settings to a PS5 Pro level, above the Series X defaults: global illumination, reflections, lighting, particles, shadows, fur, tessellation, volumetrics and more. The upscaler, render scale and frame generation stay as you have them. Close the game, run `powershell -ExecutionPolicy Bypass -File ps5pro.ps1`; `-Undo` puts your settings back. It costs frame rate: about 43 fps in the city on an RTX 5070 Ti at 1440p with Ray Reconstruction. New.
 - **`prepare-shaders` honours `LARP_SHADER_SAVE=<dir>`**: every program's container and translation written by hash, without running the game. New.
 - **Reflex with frame generation off**: after the driver's sleep, a game tick that would begin early waits for an even step, so motion stays even on a card-limited frame rate. `LARP_REFLEX_EVEN=0` turns it off. New.
+- **DualSense**: joisful's vodka-dualsense v1.1 merged in (haptics, gyro, the pad's speaker and more). Sound the game sends to the pad's speaker (phone calls, police radio) is also mixed into the game audio at 25%.
+- **DLSS 5 page in the F10 menu**: how strongly DLSS 5 changes each kind of thing (skin, clothes, cars, lighting, reflections and more).
+- **Frame Warp, more**: the warp is a sideways shift with held edges instead of a stretch, a part of the foretold turn can be drawn ahead (`frame_warp_ahead`), on foot the ground near the camera follows the orbit round the player instead of sliding with the far picture, moving cars keep their own vectors so the shadow under them stays put, and a stick reading with the wrong sign no longer replaces what was learned.
+- **Tree fix** (open VODKA pull request #1826, the batch part): `LARP_TREE_FIX=<1.5 to 4>` draws trees, bushes and other instanced foliage as full models that many times further out. Game build 1.0.2.1. Costs frame rate. Off unless set.
+- **Object detail distance stays** (open VODKA pull request #292): the title resets its world detail scale about a minute in; the value set in the menu is put back each frame. Held at 2 at most, as 4 fills the title's tile heap.
+- **Windows display scaling**: the process declares itself per-monitor DPI aware at start.
 - **The launcher's updater** looks at this repository's releases instead of VODKA's.
+
+Switches the current build is played with: `LARP_SECONDARY_MIP_BIAS=0` (no crawling pattern on fine repeating textures, VODKA issue #3849), `LARP_LIGHTING_SPLIT_4WAY=0` (no flicker on mirrors, sand, people and buildings, #3666), `LARP_HIDE_PAD_CURSOR=1`, `LARP_TREE_FIX=2`.
 
 Suggested switches beside it: `LARP_ALLOCATOR_RESETS=600` (VODKA's own, default only under Wine) and leave `LARP_KEPT_MIPS_MB` unset. On a 16 GB card, `LARP_TEX_BLOCK_MB=32` and `LARP_CARD_HEAP_MB=64` (VODKA's own, its sizes for small cards) leave less memory unused inside its heaps.
 

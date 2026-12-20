@@ -5,11 +5,15 @@
 //! while open and through release of the closing press. Other held inputs
 //! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
+mod draw;
 mod fov;
+pub(crate) mod look;
+pub(crate) mod mouse;
 
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
+use crate::modules::gameinput::playstation::{Battery, battery};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
 use crate::modules::gameinput::mnk;
@@ -42,6 +46,10 @@ pub(crate) struct BackPads {
     pub ids: [u64; BACK_PADS],
 }
 
+/// The new look's: the row back to its default, and its whole tab.
+pub const RESET: u32 = 0x1_0000;
+pub const RESET_ALL: u32 = 0x2_0000;
+
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
@@ -64,8 +72,10 @@ const PICTURE_PAGE: usize = 0;
 const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const PAD_PAGE: usize = 4;
+const NEURAL_PAGE: usize = 5;
+const PAGE_COUNT: usize = 6;
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Controller", "DLSS 5"];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -156,6 +166,10 @@ pub(super) struct Menu {
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
     top: [usize; PAGE_COUNT],
+    /// Where the cursor is in the new look.
+    look: look::Place,
+    /// The new look is the one shown.
+    new_look: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
@@ -174,6 +188,10 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
+    /// The controller's battery as it was drawn.
+    battery_seen: Option<Battery>,
+    /// The launcher changed a value since the menu was drawn.
+    stale: bool,
 }
 
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
@@ -185,6 +203,7 @@ fn picture_page(key: &str) -> usize {
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
+        key if key.starts_with("neural_rendering") => NEURAL_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -199,6 +218,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
             }
             match def.page {
                 Page::Picture => picture_page(def.key) == page,
+                Page::Controller => page == PAD_PAGE,
                 Page::Untested => page == UNTESTED_PAGE,
             }
         })
@@ -388,10 +408,13 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
-        // The `Limiter:` row follows the advisor's samples (twice a
-        // second at most, only when its text changed).
-        show(s);
+    } else {
+        let clicked = s.menu.new_look && mouse::poll(s);
+        if s.menu.open && (look::holding(s, held | mouse::held(s), now) | clicked || fov::mouse(s) || std::mem::take(&mut s.menu.stale) || s.menu.limiter_seen != advisor::generation() || s.menu.battery_seen != battery()) {
+            // The `Limiter:` row follows the advisor's samples
+            // (twice a second at most, only when its text changed).
+            show(s);
+        }
     }
     true
 }
@@ -409,6 +432,10 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.rebind = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.look.leave();
+    if std::mem::take(&mut s.menu.new_look) {
+        look::hide();
+    }
     s.menu.swallow = Some(CloseHold {
         sources: s.menu.held & sources,
         deadline: Instant::now() + SWALLOW_MAX,
@@ -594,6 +621,26 @@ fn edit_setting(s: &mut State, o: usize, e: usize, act: u32) {
     }
 }
 
+const INACTIVE: &str = "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).";
+
+/// Listens for the key that the control `row` is to have.
+fn start_rebind(s: &mut State, row: ControlRow) {
+    if let ControlRow::Bind(i) = row {
+        s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
+    }
+}
+
+fn reset_controls(s: &mut State) {
+
+                s.menu.note = Some(match mnk::reset_defaults() {
+                    Ok(p) => format!(
+                        "Reset controls to defaults ({}).",
+                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
+                    ),
+                    Err(e) => format!("Could not reset bindings.ini ({e})."),
+                });
+            }
+
 fn act_on_controls(s: &mut State, act: u32) {
     let list = control_rows(s);
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
@@ -633,23 +680,15 @@ fn act_on_controls(s: &mut State, act: u32) {
             return;
         }
         if !mnk::enabled() {
-            s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
+            s.menu.note = Some(INACTIVE.to_owned());
             return;
         }
         match row {
-            ControlRow::Bind(i) => {
-                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
+            ControlRow::Bind(_) => {
+                start_rebind(s, row);
                 return;
             }
-            ControlRow::ResetDefaults => {
-                s.menu.note = Some(match mnk::reset_defaults() {
-                    Ok(p) => format!(
-                        "Reset controls to defaults ({}).",
-                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Could not reset bindings.ini ({e})."),
-                });
-            }
+            ControlRow::ResetDefaults => reset_controls(s),
             _ => s.menu.edit = Some(control_current_idx(row)),
         }
     } else if act & BACK != 0 {
@@ -668,6 +707,10 @@ fn act_on_controls(s: &mut State, act: u32) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.new_look {
+        look::act_on(s, act);
+        return;
+    }
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
@@ -724,9 +767,11 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &s.opts[o];
+    // The launcher may just have saved another value, which the last choice
+    // made here is to replace.
+    if opt.wanted == to && !super::sync::differs(&s.path, opt.def, to) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
@@ -741,9 +786,27 @@ fn change(s: &mut State, o: usize, to: Pick) {
         tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
         return;
     }
+    super::sync::saved();
+    let when = give(s, o, to);
+    println!(
+        "settings       menu: {} {} -> {}, {when}; written to {}",
+        def.key,
+        was,
+        s.opts[o].text(to),
+        s.path.display()
+    );
+}
+
+/// The choice the file has for option `o`, saved here or by the launcher,
+/// given to the title at once or at the next start; says which.
+pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
+    let opt = &mut s.opts[o];
+    let def = opt.def;
     opt.wanted = to;
-    let saved = format!("written to {}", s.path.display());
-    let when = match opt.when(s.live) {
+    if opt.env.is_some() {
+        return format!("but {} fixes it this run", def.env.unwrap_or_default());
+    }
+    match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -756,13 +819,34 @@ fn change(s: &mut State, o: usize, to: Pick) {
             if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    }
+}
+
+/// The option whose value is being chosen or dragged.
+pub(super) fn editing(s: &State) -> Option<usize> {
+    if !s.menu.open {
+        return None;
+    }
+    if s.menu.new_look {
+        return look::editing(s);
+    }
+    s.menu.edit?;
+    if let Some(slider) = &s.menu.slider {
+        return Some(slider.option());
+    }
+    let (page, at) = (s.menu.page, s.menu.cursor[s.menu.page]);
+    if page == CONTROLS_PAGE {
+        return match control_rows(s).get(at) {
+            Some(&ControlRow::PadSetting(o)) => Some(o),
+            _ => None,
+        };
+    }
+    on_page(s, page).get(at).copied()
+}
+
+/// The open menu is drawn again at the next poll.
+pub(super) fn redraw(s: &mut State) {
+    s.menu.stale = true;
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -822,6 +906,10 @@ fn title_bar(page: usize) -> Row {
 /// Where the `Limiter:` row's text starts: after its label, the text has
 /// [`advisor::SUMMARY_MOST`] columns.
 const LIMITER_AT: u16 = 10;
+
+fn battery_text(battery: Battery) -> String {
+    format!("{}%{}", battery.percent, if battery.charging { ", charging" } else { "" })
+}
 
 /// What limits the frame rate now (`larp_gpu::overlay::advisor`), under
 /// the title on every page, so opening F10 says what to change.
@@ -1027,8 +1115,23 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
-/// The panel for the menu as it stands, shown from the next present.
+/// The menu as it stands, shown from the next present: the new look, or the
+/// classic panel if that is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    s.menu.limiter_seen = advisor::generation();
+    s.menu.battery_seen = battery();
+    if look::chosen(s) && look::show(s) {
+        s.menu.slider = None;
+        s.menu.new_look = true;
+        return;
+    }
+    if std::mem::take(&mut s.menu.new_look) {
+        look::hide();
+    }
+    show_classic(s);
+}
+
+fn show_classic(s: &mut State) {
     let page = s.menu.page;
     s.menu.limiter_seen = advisor::generation();
     let mut previous = s.menu.slider.take();
@@ -1042,10 +1145,13 @@ fn show(s: &mut State) {
     let mut rows = Vec::new();
     rows.push(title_bar(page));
     rows.push(limiter_row());
+    let battery = battery().map(|b| format!("The DualSense. Battery {}.", battery_text(b)));
     let about_page = match page {
         PICTURE_PAGE => "Display, performance, upscaling, and world density.",
         HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
         UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+        NEURAL_PAGE => "How much of DLSS 5 each thing takes. Changes show at once.",
+        PAD_PAGE => battery.as_deref().unwrap_or("The DualSense, as the PS5 version has it."),
         _ => unreachable!("Controls has its own panel"),
     };
     rows.push(row(
@@ -1207,7 +1313,8 @@ mod tests {
         let picture = keys(PICTURE_PAGE);
         let fx = keys(HDR_FX_PAGE);
         let controls = keys(CONTROLS_PAGE);
-        let mut actual = [picture.as_slice(), fx.as_slice(), controls.as_slice()].concat();
+        let neural = keys(NEURAL_PAGE);
+        let mut actual = [picture.as_slice(), fx.as_slice(), controls.as_slice(), neural.as_slice()].concat();
         let mut expected = visible(Page::Picture);
         actual.sort_unstable();
         expected.sort_unstable();
@@ -1239,7 +1346,7 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = ["Picture", "HDR & FX", "Untested", "Controls", "Controller", "DLSS 5"];
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
@@ -1267,19 +1374,20 @@ mod tests {
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
         assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        for page in 0..PAGE_COUNT {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            // The controller's few options all fit.
+            assert!(page == PAD_PAGE || s.menu.top[page] > 0);
             act_on(&mut s, NEXT_PAGE);
         }
         assert_eq!(s.menu.page, 0);
         let positions = (s.menu.cursor, s.menu.top);
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, [4, 3, 2, 1, 0]),
+            (RIGHT, [1, 2, 3, 4, 0]),
+            (LEFT, [4, 3, 2, 1, 0]),
         ] {
             for page in order {
                 act_on(&mut s, action);
@@ -1292,6 +1400,8 @@ mod tests {
     #[test]
     fn fov_slider_activates_only_on_hdr_fx_while_its_row_is_visible() {
         let mut s = menu_with_options();
+        // The slider is the classic panel's.
+        s.opts.retain(|o| o.def.target != Target::MenuStyle);
         show(&mut s);
         assert!(s.menu.slider.is_none());
         act_on(&mut s, NEXT_PAGE);
@@ -1346,6 +1456,8 @@ mod tests {
         let text = "[picture]\n; keep\nperf_alerts = auto\n";
         std::fs::write(&path, text).unwrap();
         s.file = file::File::parse(text);
+        // The rows are the classic panel's.
+        s.opts.retain(|o| o.def.target != Target::MenuStyle);
         let rows = control_rows(&s);
         let options = on_page(&s, CONTROLS_PAGE);
         assert_eq!(options.len(), 4);
@@ -1898,7 +2010,7 @@ mod tests {
         let scale = find(Target::NeuralRenderingScale);
         for index in [on, scale] {
             let opt = &s.opts[index];
-            assert!(on_page(&s, PICTURE_PAGE).contains(&index));
+            assert!(on_page(&s, NEURAL_PAGE).contains(&index));
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
             assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
             assert_eq!(opt.when(false), When::Now);

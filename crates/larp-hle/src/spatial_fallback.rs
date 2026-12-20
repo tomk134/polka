@@ -98,6 +98,11 @@ fn form_factor_rank(form_factor: Option<u32>) -> u8 {
     }
 }
 
+/// Whether an endpoint is a PlayStation controller's own sound card.
+fn is_controller(friendly_name: &str) -> bool {
+    friendly_name.contains("DualSense") || friendly_name.contains("Wireless Controller")
+}
+
 /// Maps `EndpointFormFactor` to the title's `headphones` argument (`r8d`),
 /// preserving `original_headphones` when the form factor is unknown/unreadable.
 fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones: u32) -> u32 {
@@ -321,10 +326,31 @@ unsafe extern "system" fn hook_spatial_init(
         );
     }
     let started = Instant::now();
+    // A controller plugged in is a new playback device, which Windows may make
+    // the default one: the game's sound stays off it.
+    #[cfg(windows)]
+    {
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: inside the title's audio init call with valid arguments.
+            unsafe { win_probe::keep_off_controller(orig, this, device, headphones, device_changed, config) }
+        }));
+        if let Ok(Some(ret)) = moved {
+            if ret & 0xFF != 0 {
+                BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
+            }
+            return ret;
+        }
+    }
+
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
+        #[cfg(windows)]
+        // SAFETY: the title's device, for the length of its call.
+        unsafe {
+            win_probe::remember(device, headphones);
+        }
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
@@ -408,7 +434,7 @@ mod win_probe {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
         DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
-        MMDeviceEnumerator, eRender,
+        MMDeviceEnumerator, eCommunications, eConsole, eMultimedia, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
@@ -526,6 +552,112 @@ mod win_probe {
             friendly_name,
             form_factor,
             spatial,
+        }
+    }
+
+    /// The endpoint (its id) and `headphones` of the title's last output that
+    /// was not a controller.
+    static LAST: std::sync::Mutex<Option<(String, u32)>> = std::sync::Mutex::new(None);
+
+    /// Notes the endpoint the title's output was set up on.
+    ///
+    /// # Safety
+    /// `device` is the title's `IMMDevice`, or null.
+    pub(super) unsafe fn remember(device: *mut c_void, headphones: u32) {
+        // SAFETY: the caller's.
+        let Some(device) = (unsafe { IMMDevice::from_raw_borrowed(&device) }) else {
+            return;
+        };
+        // SAFETY: a valid endpoint.
+        let probe = unsafe { probe_device(device) };
+        let name = probe.friendly_name.unwrap_or_default();
+        tracing::info!(endpoint = name, "audio: the endpoint the game plays on");
+        if let Some(id) = probe.id.filter(|_| !super::is_controller(&name)) {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, headphones));
+        }
+    }
+
+    /// When the title is about to play on a controller's sound card, sets it
+    /// up elsewhere: where it last played, else on another of Windows' default
+    /// devices, else on the best other output. `None` leaves it to the title:
+    /// no controller, nothing else that works, or `LARP_DS_GAME_AUDIO=1`.
+    ///
+    /// # Safety
+    /// Called from `hook_spatial_init` with the title's live arguments.
+    pub(super) unsafe fn keep_off_controller(
+        orig: SpatialInitFn,
+        this: *mut c_void,
+        device: *mut c_void,
+        headphones: u32,
+        device_changed: u32,
+        config: *const c_void,
+    ) -> Option<u32> {
+        // SAFETY: the caller's; COM calls with parameters built here.
+        unsafe {
+            let from = probe_device(IMMDevice::from_raw_borrowed(&device)?);
+            let from_name = from.friendly_name.unwrap_or_default();
+            if !super::is_controller(&from_name) || std::env::var("LARP_DS_GAME_AUDIO").is_ok_and(|v| v.trim() == "1") {
+                return None;
+            }
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut tries: Vec<(IMMDevice, Option<u32>)> = Vec::new();
+            if let Some((id, flag)) = last {
+                let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
+                if let Ok(device) = devices.GetDevice(windows::core::PCWSTR(wide.as_ptr())) {
+                    tries.push((device, Some(flag)));
+                }
+            }
+            for role in [eConsole, eMultimedia, eCommunications] {
+                if let Ok(device) = devices.GetDefaultAudioEndpoint(eRender, role) {
+                    tries.push((device, None));
+                }
+            }
+            if let Ok(all) = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                let others: Vec<IMMDevice> = (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()).collect();
+                let infos: Vec<CandidateInfo> = others
+                    .iter()
+                    .enumerate()
+                    .map(|(index, device)| {
+                        let probe = probe_device(device);
+                        CandidateInfo {
+                            index,
+                            id: probe.id,
+                            friendly_name: probe.friendly_name,
+                            form_factor: probe.form_factor,
+                            spatial_ok: probe.spatial.ready(),
+                            format_count: probe.spatial.format_count(),
+                        }
+                    })
+                    .collect();
+                tries.extend(rank_fallback_candidates(&infos, from.id.as_deref()).into_iter().map(|i| (others[i].clone(), None)));
+            }
+            for (device, flag) in tries {
+                if !device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE) {
+                    continue;
+                }
+                let probe = probe_device(&device);
+                let name = probe.friendly_name.unwrap_or_default();
+                if super::is_controller(&name) {
+                    continue;
+                }
+                let flag = flag.unwrap_or_else(|| headphones_flag_for_form_factor(probe.form_factor, headphones));
+                let ret = orig(this, device.as_raw(), flag, device_changed, config);
+                if ret & 0xFF != 0 {
+                    tracing::info!(from = from_name, to = name, "audio: Windows put the game's sound on the controller; kept on the normal output (LARP_DS_GAME_AUDIO=1 allows the controller)");
+                    if let Some(id) = probe.id {
+                        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, flag));
+                    }
+                    return Some(ret);
+                }
+                // As in the fallback below: not again on what the failed call
+                // left behind, neither here nor by the title's own call.
+                if !may_reenter(this) {
+                    return Some(ret);
+                }
+            }
+            tracing::warn!(endpoint = from_name, "audio: the game's sound goes to the controller: no other output works");
+            None
         }
     }
 
@@ -694,13 +826,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_controllers_sound_card_is_told_by_its_name() {
+        assert!(is_controller("Speakers (3- DualSense Wireless Controller)"));
+        assert!(is_controller("Speakers (Wireless Controller)"));
+        assert!(!is_controller("Speakers (Realtek(R) Audio)"));
+        assert!(!is_controller("Headphones (Wireless Headset)"));
+    }
+
+    #[test]
     fn logs_only_the_flag_bytes_and_forwards_the_original_arguments() {
         const HEADPHONES: u32 = 2622041089;
         const CHANGED: u32 = 905682688;
         assert_eq!(logged_flag(HEADPHONES), 1);
         assert_eq!(logged_flag(CHANGED), 0);
         assert_eq!(logged_flag(CHANGED + 1), 1);
-
         unsafe extern "system" fn init(
             this: *mut c_void,
             device: *mut c_void,

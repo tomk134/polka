@@ -149,7 +149,10 @@ mod tests {
     #[test]
     fn recovers_only_the_captured_parachute_call() {
         let offset = DISPATCH_RVA - FAULT_RVA;
-        let mut image = vec![0u8; offset + DISPATCH_CODE.len()];
+        // With the space before it, so that the base is a real address wherever the
+        // allocator puts it.
+        let mut whole = vec![0u8; DISPATCH_RVA + DISPATCH_CODE.len()];
+        let image = &mut whole[FAULT_RVA..];
         image[..FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
         image[offset..].copy_from_slice(&DISPATCH_CODE);
         let base = image.as_ptr() as usize - FAULT_RVA;

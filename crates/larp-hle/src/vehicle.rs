@@ -406,34 +406,8 @@ pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
-        (Seat::None, None, false)
-    } else {
-        // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => (Seat::None, None, false),
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        let vt = vehicle_model_type(veh);
-                        // Wheelchairs keep the player in seat 0 while using on-foot
-                        // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                        // `Passenger` so driving remaps stay off and auto-center holds.
-                        if is_wheelchair_veh(base, veh) {
-                            (Seat::Passenger, vt, true)
-                        } else {
-                            (classify_driver_seat(vt), vt, false)
-                        }
-                    }
-                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
-                }
-            }
-        }
-    };
+    // SAFETY: `BASE` is set only for the image of build 1.0.2.1.
+    let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     // For the frame warp's camera memory: 0 on foot, else one more than the vehicle's type.
     let kind = if seat == Seat::None { 0 } else { veh_type.map_or(63, |t| 1 + t.min(61) as u8) };
     KIND.store(kind, Ordering::Relaxed);
@@ -448,6 +422,162 @@ pub fn seat() -> Seat {
         );
     }
     seat
+}
+
+/// Whether the local player is surely in play and on foot, where LT aims. Also
+/// while mouse and keyboard is off. Unlike [`seat`], vehicle data that cannot be
+/// read does not count as on foot; a vehicle that [`seat`] finds never does.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn on_foot(base: usize) -> bool {
+    /// The checks that were logged, by [`Check`].
+    static LOGGED: AtomicU8 = AtomicU8::new(0);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: the caller's.
+    match unsafe { in_vehicle(base) } {
+        Ok(true) => false,
+        // SAFETY: the caller's.
+        Ok(false) => matches!(unsafe { seat_in(base) }, Some((Seat::None, ..))),
+        Err(Unknown { check, values }) => {
+            let bit = 1 << check as u8;
+            if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::warn!(
+                    "gyro aiming: not sure whether the player is on foot, so \"while aiming\" stays off meanwhile: {} ({})",
+                    check.text(),
+                    values.map(|(name, value)| format!("{name}={value:#x}")).join(" "),
+                );
+            }
+            false
+        }
+    }
+}
+
+/// What [`in_vehicle`] could not make sense of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Player,
+    Handle,
+    Tables,
+    Component,
+    AltComponent,
+    Vehicle,
+    AltVehicle,
+}
+
+impl Check {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Player => "the player is not a ped",
+            Self::Handle => "the player's handle is not a ped's",
+            Self::Tables => "the component tables cannot be read",
+            Self::Component => "the vehicle component cannot be read",
+            Self::AltComponent => "the second vehicle component cannot be read",
+            Self::Vehicle => "the vehicle component's vehicle is not one",
+            Self::AltVehicle => "the second vehicle component's vehicle is not one",
+        }
+    }
+}
+
+/// The check that failed and the values it read, for the log.
+#[derive(Debug)]
+struct Unknown {
+    check: Check,
+    values: [(&'static str, u64); 3],
+}
+
+/// Whether the local player is in a vehicle, from the same data as
+/// [`vehicle_ped_is_in`]; an error where that cannot be read or makes no sense.
+/// A component that says "in a vehicle" with an empty pointer is in none, as
+/// there.
+///
+/// # Safety
+/// `base` is the title's image of build 1.0.2.1.
+unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
+    let unknown = |check, values| Err(Unknown { check, values });
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        let kind = |entity: u64| if ptr_ok(entity) { ((entity + 0x30) as *const u8).read() } else { 0 };
+        if kind(player) != ENTITY_TYPE_PED {
+            return unknown(Check::Player, [("player", player), ("type", kind(player).into()), ("expected", ENTITY_TYPE_PED.into())]);
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let ent_idx = (handle & INVALID_HANDLE_IDX) as usize;
+        if (handle & 0x003e_0000) != 0x0006_0000 || ent_idx >= 0x1_0000 {
+            return unknown(Check::Handle, [("handle", handle.into()), ("type", u64::from(handle >> 17 & 0x1f)), ("index", ent_idx as u64)]);
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        if !(PED_COMP_VEHICLE + 1..=0x400).contains(&stride) || !ptr_ok_u16(map) || !ptr_ok(pools) {
+            return unknown(Check::Tables, [("stride", stride as u64), ("map", map), ("pools", pools)]);
+        }
+        // Each: the component, where it says so, the vehicle, and its checks. A
+        // vehicle in either counts, whatever the other says.
+        let mut answer = Ok(false);
+        for (comp_id, flag, bit, vehicle, readable, sensible) in [
+            (PED_COMP_VEHICLE, 0x10, PED_IN_VEHICLE_BIT as u8, 0x898, Check::Component, Check::Vehicle),
+            (PED_COMP_VEH_ALT, 0xdb2, 1, 0xda0, Check::AltComponent, Check::AltVehicle),
+        ] {
+            let slot = (map as *const u16).add(ent_idx * stride + comp_id).read_unaligned();
+            if slot == 0xffff {
+                continue; // a ped without the component
+            }
+            let Some(comp) = ped_comp(base, handle, comp_id) else {
+                let pool = (pools + (comp_id * 16) as u64) as *const u64;
+                let (start, size) = (pool.read_unaligned(), pool.add(1).read_unaligned());
+                answer = answer.and(unknown(readable, [("slot", slot.into()), ("pool", start), ("size", size)]));
+                continue;
+            };
+            let flags = ((comp + flag) as *const u8).read();
+            let veh = ((comp + vehicle) as *const u64).read_unaligned();
+            if flags & bit == 0 || veh == 0 {
+                continue;
+            }
+            if kind(veh) == ENTITY_TYPE_VEHICLE {
+                return Ok(true);
+            }
+            answer = answer.and(unknown(sensible, [("flags", flags.into()), ("vehicle", veh), ("type", kind(veh).into())]));
+        }
+        answer
+    }
+}
+
+/// The seat, the vehicle's type and whether it is a wheelchair; `None` out of
+/// play.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        Some(match vehicle_ped_is_in(base, player, handle) {
+            None => (Seat::None, None, false),
+            Some(veh) if is_driver_of(base, veh, player) => {
+                let vt = vehicle_model_type(veh);
+                // Wheelchairs keep the player in seat 0 while using on-foot
+                // LT/RT aim & shoot controls (matching `0x144efb330`); report
+                // `Passenger` so driving remaps stay off and auto-center holds.
+                if is_wheelchair_veh(base, veh) {
+                    (Seat::Passenger, vt, true)
+                } else {
+                    (classify_driver_seat(vt), vt, false)
+                }
+            }
+            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+        })
+    }
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -886,6 +1016,105 @@ mod tests {
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, other_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
         }
+    }
+
+    #[test]
+    fn unreadable_vehicle_data_is_not_on_foot() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        let (stride, ent_idx) = (0x50usize, 3usize);
+        let at = ent_idx * stride;
+
+        let mut vehicle = vec![0u64; 32];
+        vehicle[6] = u64::from(ENTITY_TYPE_VEHICLE); // +0x30
+        let vehicle_ptr = vehicle.as_ptr() as u64;
+        let mut player = vec![0u64; 32];
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[0x98 / 8] = u64::from(0x0006_0000u32 | ent_idx as u32) << 32; // +0x9c
+
+        // One element of each component.
+        let comps = [vec![0u64; 0x200], vec![0u64; 0x200]];
+        let mut pools = vec![0u64; stride * 2];
+        for (comp, id) in comps.iter().zip([PED_COMP_VEHICLE, PED_COMP_VEH_ALT]) {
+            pools[id * 2] = comp.as_ptr() as u64;
+            pools[id * 2 + 1] = 0x1000;
+        }
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        let set = |comp: usize, offset: usize, value: u64| unsafe {
+            ((comps[comp].as_ptr() as usize + offset) as *mut u64).write_unaligned(value);
+        };
+
+        // SAFETY: every table is local to this test.
+        let check = |arena: &[u8]| unsafe {
+            (on_foot(arena.as_ptr() as usize), in_vehicle(arena.as_ptr() as usize).map_err(|unknown| unknown.check))
+        };
+        let unknown = |check| (false, Err(check));
+        let on_foot_now = (true, Ok(false));
+        assert_eq!(base, arena.as_ptr() as usize);
+
+        // SAFETY: no player is out of play, before any vehicle data is read.
+        assert!(unsafe { !on_foot(0) && !on_foot(base) });
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        assert_eq!(check(&arena), unknown(Check::Tables), "no tables");
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        assert_eq!(check(&arena), unknown(Check::Tables), "no pools");
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        // Without the components, or with them and nothing set: on foot.
+        assert_eq!(check(&arena), on_foot_now);
+        comp_map[at + PED_COMP_VEHICLE] = 0;
+        comp_map[at + PED_COMP_VEH_ALT] = 0;
+        assert_eq!(check(&arena), on_foot_now);
+
+        // Either component says in a vehicle: with one, with none, and with
+        // something else.
+        let components = [(0, 0x10, 0x20, 0x898, Check::Vehicle), (1, 0xdb2, 1, 0xda0, Check::AltVehicle)];
+        for (comp, flag, value, at, nonsense) in components {
+            set(comp, flag, value);
+            assert_eq!(check(&arena), on_foot_now, "the flag with an empty pointer");
+            // Not aligned, no address, and a ped.
+            for bad in [vehicle_ptr + 1, 0x20, player.as_ptr() as u64] {
+                set(comp, at, bad);
+                assert_eq!(check(&arena), unknown(nonsense), "{bad:#x}");
+            }
+            set(comp, at, vehicle_ptr);
+            assert_eq!(check(&arena), (false, Ok(true)));
+            // What keyboard driving reads stays as it was.
+            assert!(unsafe { seat_in(base) }.is_some_and(|(seat, ..)| seat == Seat::Passenger));
+            set(comp, at, 0);
+            assert!(unsafe { seat_in(base) }.is_some_and(|(seat, ..)| seat == Seat::None));
+            set(comp, flag, 0);
+            assert_eq!(check(&arena), on_foot_now);
+        }
+        // A flag with nothing behind it does not hide the other's vehicle, nor
+        // does one with something else.
+        for (empty, other) in [(0, 1), (1, 0)] {
+            let [(_, flag, value, at, _), (_, flag2, value2, at2, _)] = [components[empty], components[other]];
+            set(empty, flag, value);
+            set(other, flag2, value2);
+            set(other, at2, vehicle_ptr);
+            for pointer in [0, 0x20] {
+                set(empty, at, pointer);
+                assert_eq!(check(&arena), (false, Ok(true)));
+            }
+            for (comp, offset) in [(empty, flag), (empty, at), (other, flag2), (other, at2)] {
+                set(comp, offset, 0);
+            }
+        }
+        assert_eq!(check(&arena), on_foot_now);
+
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0;
+        assert_eq!(check(&arena), unknown(Check::Component), "a pool without a size");
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0x1000;
+        for bad in [0, PED_COMP_VEHICLE as u32, 0x401] {
+            write_u32(&mut arena, PED_COMP_STRIDE, bad);
+            assert_eq!(check(&arena), unknown(Check::Tables), "stride {bad:#x}");
+        }
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        player[0x98 / 8] = u64::from(0x0004_0000u32 | ent_idx as u32) << 32;
+        assert_eq!(check(&arena), unknown(Check::Handle), "a vehicle's handle");
+        player[6] = 0;
+        assert_eq!(check(&arena), unknown(Check::Player), "not a ped");
     }
 
     #[test]

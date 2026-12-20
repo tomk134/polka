@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use larp_loader::callhook::{self, Regs};
 
+use crate::modules::gameinput::gyro;
+
 /// The build these offsets are of.
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -191,27 +193,104 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
-pub fn install_for(blake3_hex: &str, base: usize) {
+/// Which title the screen checks read: none unless the image (`blake3_hex`) is
+/// [`BUILD`].
+pub(crate) fn set_screens(blake3_hex: &str, base: usize) {
     SCREENS.store(if blake3_hex == BUILD { base } else { 0 }, Ordering::Release);
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
-    }
-    if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
-        return;
-    }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
 
-/// Installs the look hook: `base` the title's image, of [`BUILD`];
-/// `sensitivity` radians per count (`None`: the default), `invert_y` up and
-/// down swapped.
+/// Installs what mouse, gyro and touchpad need of the title, if its image
+/// (`blake3_hex`) is [`BUILD`]: the look hook for the mouse if mouse and
+/// keyboard is on (`bindings.ini`) and its `NativeAim` not off, and for the
+/// gyro if it is chosen; the map's for the mouse, or with mouse and keyboard
+/// off for the pad. Call after the settings are loaded, before the title runs.
+pub fn install_for(blake3_hex: &str, base: usize) {
+    set_screens(blake3_hex, base);
+    let aim = crate::modules::gameinput::aim_settings();
+    match &aim {
+        None => {}
+        Some(aim) if !aim.native => tracing::info!("mouse aiming: through the right stick (NativeAim = 0)"),
+        Some(_) if blake3_hex != BUILD => {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
+        // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+        Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
+    }
+    let truekeys = crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
+    let chosen = gyro::when() != gyro::When::Off;
+    for part in pad_parts(aim.is_some(), installed(), chosen, blake3_hex == BUILD, truekeys) {
+        match part {
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            PadPart::Look => unsafe { install_gyro(base) },
+            // SAFETY: as above.
+            PadPart::Map => unsafe { install_map(base, false) },
+            PadPart::GyroOff(why) => {
+                GYRO.store(why as u8, Ordering::Release);
+                if chosen {
+                    tracing::warn!("gyro aiming: {}", why.text());
+                }
+            }
+            PadPart::MapOff => {
+                tracing::info!("map: the touchpad and the marker fix are off because TrueKeys is installed");
+            }
+        }
+    }
+}
+
+/// What the pad gets of the title beside the mouse's hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadPart {
+    /// The look hook, or the mouse's if that is in.
+    Look,
+    /// The map's hooks without the mouse's.
+    Map,
+    GyroOff(GyroState),
+    MapOff,
+}
+
+/// `mnk`: mouse and keyboard is on, and the map its affair; `mouse`: its look
+/// hook is in. `gyro`: chosen at the start. `build`: the image is [`BUILD`].
+fn pad_parts(mnk: bool, mouse: bool, gyro: bool, build: bool, truekeys: bool) -> Vec<PadPart> {
+    let look = if !build {
+        PadPart::GyroOff(GyroState::OtherBuild)
+    } else if truekeys {
+        PadPart::GyroOff(GyroState::TrueKeys)
+    } else if gyro || mouse {
+        // With the mouse's hook in, it needs no restart when chosen later.
+        PadPart::Look
+    } else {
+        PadPart::GyroOff(GyroState::NextStart)
+    };
+    let map = (!mnk && build).then_some(if truekeys { PadPart::MapOff } else { PadPart::Map });
+    std::iter::once(look).chain(map).collect()
+}
+
+/// TrueKeys is installed in the game's folder, as the launcher tells: it
+/// changes the same code of the title. A manual uninstall can leave its files,
+/// but then both loaders are the same.
+fn truekeys_in(game: &std::path::Path) -> bool {
+    let loader = |name: &str| std::fs::read(game.join(name)).ok().filter(|bytes| !bytes.is_empty());
+    game.join("truekeys.ini").is_file()
+        && loader("amd_fidelityfx_loader_xbox_original.dll")
+            .zip(loader("amd_fidelityfx_loader_xbox.dll"))
+            .is_some_and(|(original, active)| original != active)
+}
+
+/// Hooks the look's entry, to run [`look_returned`] when it returns.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn hook_look(base: usize) -> Result<(), String> {
+    let stub = callhook::after_stub(look_returned).map_err(|e| format!("its return stub was not made: {e}"))?;
+    AFTER.store(stub, Ordering::Relaxed);
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) }
+        .map_err(|e| format!("the look's entry is not the code expected: {e}"))
+}
+
+/// Installs the look hook for the mouse: `base` the title's image, of
+/// [`BUILD`]; `sensitivity` radians per count (`None`: the default),
+/// `invert_y` up and down swapped.
 ///
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
@@ -219,17 +298,9 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
-    let stub = match callhook::after_stub(look_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!("mouse aiming: not in, its return stub was not made: {e}");
-            return;
-        }
-    };
-    AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
-    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+    // SAFETY: the caller's promise.
+    match unsafe { hook_look(base) } {
         Ok(()) => {
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
@@ -245,9 +316,27 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
-            tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
+            tracing::warn!("mouse aiming: not in, {e}");
         }
     }
+}
+
+/// Readies the look for the gyro: through the mouse's hook if it is in. The
+/// mouse is left alone.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_gyro(base: usize) {
+    if !installed() {
+        // SAFETY: the caller's promise.
+        if let Err(e) = unsafe { hook_look(base) } {
+            GYRO.store(GyroState::OtherBuild as u8, Ordering::Release);
+            tracing::warn!("gyro aiming: off, {e}");
+            return;
+        }
+        tracing::info!("gyro aiming: the title's look is hooked for it, without the mouse");
+    }
+    GYRO.store(GyroState::Ready as u8, Ordering::Release);
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -280,13 +369,23 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
-    let base = BASE.load(Ordering::Relaxed);
+    let base = SCREENS.load(Ordering::Relaxed);
     // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
     let now_ms = if base != 0 {
         unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
     } else {
         0
     };
+    if installed() {
+        mouse_look(block, now_ms, block_locked);
+    }
+    if !block_locked && gyro::when() != gyro::When::Off {
+        gyro_look(block, now_ms);
+    }
+}
+
+/// The mouse's share of the look on `block`.
+fn mouse_look(block: u64, now_ms: u32, block_locked: bool) {
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts. Publish the same decision to routing and FrameWarp.
     let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,25 +406,34 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
-    // SAFETY: these are the two look scales in the live LookInputBlock.
-    let zoom = |at: usize| {
-        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
-        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-    };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let [sx, sy] = zoom_scales(block);
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);
     if dx == 0 && dy == 0 {
         return;
     }
+    // RAGE axes: mouse right turns clockwise (heading down), mouse
+    // up (dy < 0) raises the pitch.
+    let dh = -(dx as f32) * sens * sx;
+    let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+    add_look(block, [dh, dp], now_ms);
+}
+
+/// The camera's own zoom scales for heading and pitch.
+fn zoom_scales(block: u64) -> [f32; 2] {
+    [0x30, 0x34].map(|at: usize| {
+        // SAFETY: these are the two look scales in the live LookInputBlock.
+        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+    })
+}
+
+/// Adds to the heading and pitch (radians) that the look put in `block`.
+fn add_look(block: u64, [dh, dp]: [f32; 2], now_ms: u32) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -337,6 +445,94 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+// ---- The gyro (`gameinput::gyro`), beside the mouse and apart from it ----
+
+/// Whether the gyro can turn the camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum GyroState {
+    /// The look hook goes in at the next start.
+    NextStart,
+    Ready,
+    TrueKeys,
+    OtherBuild,
+}
+
+impl GyroState {
+    fn now() -> Self {
+        let now = GYRO.load(Ordering::Acquire);
+        [Self::Ready, Self::TrueKeys, Self::OtherBuild].into_iter().find(|s| *s as u8 == now).unwrap_or(Self::NextStart)
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Ready => "",
+            Self::NextStart => "Restart the game to use Gyro Aiming.",
+            Self::TrueKeys => "Off because TrueKeys is installed. It changes the same code.",
+            Self::OtherBuild => "Off: not available on this build of the game.",
+        }
+    }
+}
+
+static GYRO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(GyroState::NextStart as u8);
+/// The pad's turns to the left and up since the look took them, in steps of
+/// [`GYRO_STEP`] radians.
+static GYRO_DELTA: LookMotion = LookMotion::new();
+const GYRO_STEP: f32 = 1e-7;
+static GYRO_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// As [`LATCH`].
+static GYRO_LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+
+/// A line for the menu when the chosen gyro does nothing.
+pub(crate) fn gyro_status() -> &'static str {
+    if gyro::when() == gyro::When::Off { "" } else { GyroState::now().text() }
+}
+
+/// The chosen gyro waits for the next start of the game.
+pub(crate) fn gyro_waits() -> bool {
+    gyro::when() != gyro::When::Off && matches!(GyroState::now(), GyroState::NextStart)
+}
+
+/// The pad turned by so many radians, to the left and up.
+pub(crate) fn gyro_turned(left: f32, up: f32) {
+    if GyroState::now() == GyroState::Ready {
+        let [left, up] = [left, up].map(|v| (v / GYRO_STEP).round() as i32);
+        GYRO_DELTA.add(left, up, now_us());
+    }
+}
+
+/// The gyro's share of the look on `block`.
+fn gyro_look(block: u64, now_ms: u32) {
+    let base = SCREENS.load(Ordering::Acquire);
+    let on = GyroState::now() == GyroState::Ready
+        && !crate::modules::gameinput::f10_open()
+        && !larp_gpu::pipeline::holding_input()
+        && crate::native_actions::our_window_in_front()
+        && pad_gameplay()
+        // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+        && (gyro::when() != gyro::When::Aiming || unsafe { crate::vehicle::on_foot(base) });
+    let (left, up) = take_gyro(block as usize, now_ms, now_us(), on);
+    if (left, up) == (0, 0) {
+        return;
+    }
+    let ([sx, sy], [across, upward]) = (zoom_scales(block), gyro::scale());
+    add_look(block, [left as f32 * GYRO_STEP * across * sx, up as f32 * GYRO_STEP * upward * sy], now_ms);
+}
+
+/// The pad's turn for one run of the look on `block` at `now`; not `on`, what
+/// came is dropped.
+fn take_gyro(block: usize, engine_ms: u32, now: u64, on: bool) -> (i32, i32) {
+    let last = GYRO_LOOK_US.swap(now, Ordering::Relaxed);
+    let mut latch = GYRO_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_ms, left, up) = *latch;
+    if on && share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (left, up);
+    }
+    let turn = GYRO_DELTA.take(last, now).filter(|_| on);
+    *latch = turn.map_or((0, 0, 0, 0, 0), |(left, up)| (block, now, engine_ms, left, up));
+    turn.unwrap_or_default()
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from
@@ -1267,7 +1463,7 @@ unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bo
 
 /// The title's map is open and updating.
 pub fn map_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     if base == 0 || !MAP_HOOKED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1284,6 +1480,11 @@ pub fn map_active() -> bool {
     }
 }
 
+/// The open map's camera, 0 for none: read on the map's thread.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
@@ -1294,7 +1495,7 @@ fn forget_map() {
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if base == 0
@@ -1315,7 +1516,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if !map_handler_bound(base, handler) {
@@ -1461,21 +1662,23 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
     LAST_MAP_UPDATE_US.store(now_us().max(1), Ordering::Release);
-    if !LOGGED_MAP.swap(true, Ordering::Relaxed) {
+    if MENUS_ON.load(Ordering::Relaxed) && !LOGGED_MAP.swap(true, Ordering::Relaxed) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
-    if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+    // Hooked for the pad alone: its touchpad moves the map, the mouse does not.
+    let pad_only = !MENUS_ON.load(Ordering::Relaxed);
+    if if pad_only { crate::modules::gameinput::f10_open() } else { ui_mode() != UiMode::Map } {
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     // Opening: what is queued waits.
@@ -1483,9 +1686,17 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     if unsafe { ((cam + 0x450) as *const u32).read_unaligned() } != 0 {
         return;
     }
-    let drag = mm::take_drag();
-    let wheel = mm::take_zoom_wheel();
-    let follow = mm::map_cursor_active();
+    let (drag, wheel, follow) = match (mm::take_drag(), mm::take_zoom_wheel()) {
+        _ if pad_only => (None, 0, false),
+        (drag, wheel) => (drag, wheel, mm::map_cursor_active()),
+    };
+    // A PlayStation pad's touchpad: about the middle, where the pad's cursor is.
+    let (touch_drag, touch_zoom) = mm::take_touch();
+    let (drag, wheel, pivot) = if touch_drag.is_some() || touch_zoom != 0 {
+        (touch_drag, touch_zoom, [0.5; 2])
+    } else {
+        (drag, wheel, mm::cursor_norm())
+    };
     if !follow && drag.is_none() && wheel == 0 {
         return;
     }
@@ -1539,7 +1750,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        let [x, y] = pivot;
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
@@ -1833,12 +2044,12 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     });
 }
 
-/// The map's and the menus' hooks, after the look's.
+/// The map's hooks and its marker fix; with `mouse` also the cursor that
+/// follows it.
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_menus(base: usize) {
-    MENUS_ON.store(true, Ordering::Release);
+unsafe fn install_map(base: usize, mouse: bool) {
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.
@@ -1880,7 +2091,8 @@ unsafe fn install_menus(base: usize) {
                             && same(MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
                             && same(MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
                         MAP_HELPERS_OK.store(helpers, Ordering::Release);
-                        if helpers
+                        if mouse
+                            && helpers
                             && let Err(e) = unsafe {
                                 callhook::redirect_call(
                                     base + MAP_CENTER_CURSOR_SITE,
@@ -1891,11 +2103,20 @@ unsafe fn install_menus(base: usize) {
                         {
                             tracing::warn!("menu mouse: the map's cursor re-centring is not hooked ({e})");
                         }
+                        // SAFETY: as the hooks before it.
+                        if let Err(e) = unsafe { crate::mapmark::install(base) } {
+                            tracing::warn!("map: a marker may go where an earlier one was set ({e})");
+                        }
                         tracing::info!(
                             zoom = map_zoom_hooked(),
                             raycast = MAP_RAYCAST_OK.load(Ordering::Relaxed),
                             helpers,
-                            "menu mouse: map cursor, drag and wheel zoom hooked"
+                            "{}",
+                            if mouse {
+                                "menu mouse: map cursor, drag and wheel zoom hooked"
+                            } else {
+                                "map: hooked for the touchpad and the marker fix, without the mouse"
+                            }
                         );
                     }
                     Err(e) => tracing::warn!("menu mouse: no map drag (its call is not the code expected: {e})"),
@@ -1904,6 +2125,17 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no map drag (no return stub: {e})"),
         }
     }
+}
+
+/// The map's and the menus' hooks for the mouse, after the look's.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_menus(base: usize) {
+    MENUS_ON.store(true, Ordering::Release);
+    // SAFETY: the caller's promise.
+    unsafe { install_map(base, true) };
+    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
@@ -1952,9 +2184,12 @@ mod tests {
     fn pad_needs_clear_screens_even_without_mouse_hooks() {
         use super::*;
         use std::cell::Cell;
-        // Only the span of image globals the screen check reads. The HUD
-        // table, vtable and components are local to this test.
-        let data = vec![Cell::new(0u8); MENU_PAUSE + 1 - SYS_PAUSE];
+        // A whole image up to the last global, so that its base is a real address
+        // wherever the allocator puts it. Only the span of globals the screen
+        // check reads is touched. The HUD table, vtable and components are
+        // local to this test.
+        let mut image = vec![0u8; MENU_PAUSE + 1];
+        let data = Cell::from_mut(&mut image[SYS_PAUSE..]).as_slice_of_cells();
         let base = data.as_ptr() as usize - SYS_PAUSE;
         let mut vtable = [0u64; 6];
         vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
@@ -2012,6 +2247,85 @@ mod tests {
         hud[5].set(3);
         entries[1][1].set(0); // incomplete wheel entry
         assert!(!play());
+    }
+
+    #[test]
+    fn the_pad_gets_only_the_hooks_it_needs() {
+        use super::{GyroState::*, PadPart::*, pad_parts};
+        // Mouse and keyboard on: never the map, and the camera only for the gyro.
+        assert_eq!(pad_parts(true, false, false, true, false), [GyroOff(NextStart)]);
+        assert_eq!(pad_parts(true, false, true, true, false), [Look]);
+        assert_eq!(pad_parts(true, true, false, true, false), [Look]);
+        // Off: the map alone, and the camera only for the gyro.
+        assert_eq!(pad_parts(false, false, false, true, false), [GyroOff(NextStart), Map]);
+        assert_eq!(pad_parts(false, false, true, true, false), [Look, Map]);
+        // TrueKeys, or another build: no hook at all.
+        for gyro in [false, true] {
+            assert_eq!(pad_parts(false, false, gyro, true, true), [GyroOff(TrueKeys), MapOff]);
+            assert_eq!(pad_parts(true, true, gyro, true, true), [GyroOff(TrueKeys)]);
+            for truekeys in [false, true] {
+                assert_eq!(pad_parts(false, false, gyro, false, truekeys), [GyroOff(OtherBuild)]);
+            }
+        }
+    }
+
+    #[test]
+    fn truekeys_is_known_by_its_files() {
+        let dir = std::env::temp_dir().join(format!("larp-truekeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox.dll", "theirs");
+        put("truekeys.ini", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "the game's");
+        assert!(super::truekeys_in(&dir));
+        // Uninstalled by hand: the original is back.
+        put("amd_fidelityfx_loader_xbox.dll", "the game's");
+        assert!(!super::truekeys_in(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_gyro_adds_to_the_look_once_a_tick_and_only_while_on() {
+        use super::*;
+        let block: [std::cell::Cell<u32>; 0x100] = std::array::from_fn(|_| std::cell::Cell::new(0));
+        let at = block.as_ptr() as u64;
+        let near = |i: usize, v: f32| (f32::from_bits(block[i].get()) - v).abs() < 1e-6;
+        // A stick's look is already there, and the camera zoomed in one way.
+        block[0].set(0.5f32.to_bits());
+        block[1].set((-0.25f32).to_bits());
+        block[0x30 / 4].set(1.0f32.to_bits());
+        block[0x34 / 4].set(0.5f32.to_bits());
+        assert_eq!(zoom_scales(at), [1.0, 0.5]);
+        add_look(at, [0.01, 0.02], 77);
+        assert!(near(0, 0.51) && near(1, -0.23) && near(0x8c / 4, 1.0));
+        assert_eq!((block[0x90 / 4].get(), block[0x94 / 4].get() & 0xff), (77, 1));
+
+        // Not ready: the pad's turns are not even kept.
+        gyro_turned(0.001, 0.002);
+        assert_eq!(GYRO_DELTA.counts.take(), (0, 0));
+        GYRO.store(GyroState::Ready as u8, Ordering::Release);
+        gyro_turned(0.001, -0.002);
+        GYRO.store(GyroState::NextStart as u8, Ordering::Release);
+        assert_eq!(GYRO_DELTA.counts.take(), (10_000, -20_000));
+
+        let t = 10_000_000;
+        assert_eq!(take_gyro(0x1000, 500, t, true), (0, 0));
+        GYRO_DELTA.add(3, 4, t + 10_000);
+        assert_eq!(take_gyro(0x1000, 516, t + 16_000, true), (3, 4));
+        // A second camera of the same tick turns along, the next tick does not.
+        assert_eq!(take_gyro(0x2000, 516, t + 17_000, true), (3, 4));
+        assert_eq!(take_gyro(0x1000, 533, t + 33_000, true), (0, 0));
+        // In a menu: dropped, not kept for later.
+        GYRO_DELTA.add(5, 6, t + 40_000);
+        assert_eq!(take_gyro(0x1000, 550, t + 50_000, false), (0, 0));
+        assert_eq!(take_gyro(0x1000, 566, t + 66_000, true), (0, 0));
+        // The camera was held for a while: what came meanwhile is dropped.
+        GYRO_DELTA.add(7, 8, t + 300_000);
+        assert_eq!(take_gyro(0x1000, 900, t + 66_000 + MINIGAME_LOCK_US, true), (0, 0));
     }
 
     #[test]

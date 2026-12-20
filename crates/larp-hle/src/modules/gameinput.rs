@@ -31,18 +31,53 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod engine_haptics;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
+mod ps5_rumble;
+pub mod options;
 mod ps5_trigger;
 pub(crate) mod sticks;
+mod crash;
+#[cfg(any(windows, test))]
+mod edge;
+pub(crate) mod gyro;
+#[cfg(any(windows, test))]
+mod low_battery;
+mod speed_limiter;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
+
+/// How strong the haptics are over Bluetooth where the menu does not say.
+pub(crate) fn bluetooth_haptics_default() -> f32 {
+    haptics::bluetooth::strength()
+}
+
+/// The trigger strength (0-10) where the menu does not say: the launcher's.
+pub(crate) fn trigger_strength_default() -> u8 {
+    playstation::default_trigger_intensity().level()
+}
+
+/// Whether the launcher or `LARP_DS_LIGHTBAR` fixes the light bar's colour.
+pub(crate) fn light_bar_fixed() -> bool {
+    playstation::configured_lightbar().is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn trigger_strength() -> u8 {
+    playstation::trigger_intensity().level()
+}
+
+#[cfg(test)]
+pub(crate) fn light_bar_colour() -> Option<[u8; 3]> {
+    playstation::lightbar()
+}
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -50,6 +85,7 @@ pub(crate) fn f10_open() -> bool {
 }
 mod script;
 mod sdl;
+mod speaker;
 mod stats;
 
 /// The documented errors.
@@ -469,7 +505,7 @@ fn alert_key_waits_for_the_settings_menu() {
     }
     // `always`: every press the advisor hears hides or shows its bar.
     let path = std::env::temp_dir().join(format!("larp-alert-key-{}.ini", std::process::id()));
-    std::fs::write(&path, "[picture]\nperf_alerts = always\n").unwrap();
+    std::fs::write(&path, "[picture]\nmenu_style = classic\nperf_alerts = always\n").unwrap();
     crate::settings::load(path.clone());
     assert_eq!(advisor::mode(), advisor::Mode::Always);
     let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
@@ -534,7 +570,7 @@ fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    const KEYS: [(u8, u32); 15] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -546,13 +582,20 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        // Q and E turn the pages too; Space and F are the new look's resets.
+        (0x51, menu::PREV_PAGE),
+        (0x45, menu::NEXT_PAGE),
+        (0x20, menu::RESET),
+        (0x46, menu::RESET_ALL),
     ];
-    const BUTTONS: [(u32, u32); 7] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
+        (X, menu::RESET),
+        (Y, menu::RESET_ALL),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -699,6 +742,9 @@ fn menu_input(
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    if anything {
+        crate::settings::from_pad(pad.pressed() && keys.is_empty());
+    }
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
     if chord && closing & crate::settings::TOGGLE != 0 {

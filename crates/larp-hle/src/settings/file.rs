@@ -34,6 +34,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controller => "controller",
     }
 }
 
@@ -57,6 +58,10 @@ impl File {
                 || (t.starts_with('[') && t.ends_with(']'));
             (!plain && entry(l).is_none()).then_some(i + 1)
         })
+    }
+
+    pub(super) fn stray_lines(&self) -> Vec<&str> {
+        self.strays().map(|n| self.lines[n - 1].as_str()).collect()
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
@@ -162,10 +167,11 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Controller, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::Controller => out.push_str("; The DualSense, as the PS5 version has it.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",

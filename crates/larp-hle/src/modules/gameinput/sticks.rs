@@ -281,10 +281,10 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         // With MNK disabled the known image publishes screen support only.
         // Replace it before any lookup, without installing a mouse hook.
-        crate::mouselook::install_for(crate::mouselook::BUILD, 0x1_4000_0000);
+        crate::mouselook::set_screens(crate::mouselook::BUILD, 0x1_4000_0000);
         assert!(crate::mouselook::pad_screens_supported());
         assert!(!crate::mouselook::installed());
-        crate::mouselook::install_for("unknown", usize::MAX);
+        crate::mouselook::set_screens("unknown", usize::MAX);
         assert!(!crate::mouselook::pad_screens_supported());
         assert_eq!(read(crate::mouselook::pad_gameplay), PUSHED);
         assert_eq!(read(|| true), PadState { left_x: 0.25, right_y: -0.25, ..PUSHED });

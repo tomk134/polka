@@ -308,6 +308,13 @@ impl<'a> InMemory<'a> {
     }
 }
 
+/// The address and length of any movie in memory the title's text names.
+fn in_memory(text: &str) -> Option<(usize, usize)> {
+    let mut fields = text.strip_prefix("memory:$")?.split_once(':')?.0.split(',');
+    let address = usize::from_str_radix(fields.next()?, 16).ok().filter(|&a| a != 0)?;
+    Some((address, fields.next()?.parse().ok()?))
+}
+
 /// The address text for one of our movies, tagged with the name the movie
 /// was asked for by. With the store's own tag in the text instead, the
 /// title's screen stayed black (Series 1.0.2.1, measured).
@@ -658,6 +665,13 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    if let Some((address, len)) = in_memory(answer.as_str())
+        && crate::typeface::reads(len)
+    {
+        // SAFETY: the bytes the title names for the movie it loads, held
+        // readable for this call; its header is checked before the rest.
+        crate::typeface::note_movie(unsafe { std::slice::from_raw_parts(address as *const u8, len) });
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };

@@ -1755,7 +1755,7 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
 // Per-frame source feeder (sends KBM events ONLY on state changes)
 // ---------------------------------------------------------------------------
 
-fn our_window_in_front() -> bool {
+pub(crate) fn our_window_in_front() -> bool {
     // SAFETY: plain Win32 queries.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -2223,10 +2223,12 @@ mod tests {
     fn drill_triggers_without_stick_caches() {
         #[repr(align(8))]
         struct Aligned<T>(T);
-        // Only the two headers and the gap between them need backing storage.
+        // A whole image up to the second header, so that its base is a real address
+        // wherever the allocator puts it. Only the two headers are touched.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut image = vec![0u8; SOURCES_CAP + 16];
+            let headers = &mut image[CONTROLS_COUNT..];
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];
