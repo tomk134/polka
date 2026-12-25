@@ -18,6 +18,11 @@ doctest = false
 name = "darner-native"
 path = "src/main.rs"
 
+# The player's way in: finds the game, makes its Windows program, starts it.
+[[bin]]
+name = "Polka"
+path = "src/polka.rs"
+
 [dependencies]
 blake3.workspace = true
 darner-pc.workspace = true

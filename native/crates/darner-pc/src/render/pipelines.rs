@@ -162,6 +162,13 @@ pub(crate) fn kept_here() -> usize {
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
+/// Locks for the first time a state is set, by its address.
+static FIRST: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+fn first_stripe(address: usize) -> usize {
+    ((address as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
 impl Made {
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
@@ -183,13 +190,14 @@ impl Made {
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
-        let mut first = false;
-        used.get_or_init(|| {
-            first = true;
+        if used.get().is_some() {
             set();
-        });
-        if !first {
+        } else {
+            // (Two of ours may be one state of the driver's: Direct3D hands the same one out for the same description. So the first of each
+            // goes under a lock of the state's address, not of ours. As VODKA #2624 does.)
+            let _alone = FIRST[first_stripe(state.as_raw() as usize)].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             set();
+            _ = used.set(());
         }
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));

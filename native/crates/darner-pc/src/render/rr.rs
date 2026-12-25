@@ -21,11 +21,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::engine::Pipe;
 use super::layouts::Bound;
-use super::passes::{Is, Pass, plain, texture, turn};
+use super::passes::{Is, Pass, Seen, plain, texture, turn};
 use super::recorder::{Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
+
+mod energy;
+mod glass;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -128,14 +131,34 @@ pub(super) fn on() -> bool {
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 pub(super) unsafe fn filters_off(base: usize) {
     let Some(build) = darner_game::identify(crate::title::BUILD) else { return };
+    let mut all = true;
     for p in build.denoiser_filters {
         // SAFETY: by contract; the bytes are compared.
         match unsafe { darner_loader::patch(base + p.rva, p.expect, p.write) } {
             Ok(()) => tracing::info!("Ray Reconstruction: the engine's {}", p.name),
-            Err(e) => tracing::warn!("Ray Reconstruction: the engine's filter stays ({} at +{:#x}): {e}", p.name, p.rva),
+            Err(e) => {
+                all = false;
+                tracing::warn!("Ray Reconstruction: the engine's filter stays ({} at +{:#x}): {e}", p.name, p.rva);
+            }
         }
     }
+    // (What builds on them wants them all, as in Classic.)
+    let mut raw = all;
+    for p in build.raw_reflections {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { darner_loader::patch(base + p.rva, p.expect, p.write) } {
+            raw = false;
+            tracing::warn!("Ray Reconstruction: the engine's stays ({} at +{:#x}): {e}", p.name, p.rva);
+        }
+    }
+    if raw {
+        tracing::info!("Ray Reconstruction: the engine's reflections: a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
+    }
+    RAW.store(raw, Relaxed);
 }
+
+/// The engine's reflections are the raw ones of this frame, of a ray for each pixel.
+static RAW: AtomicBool = AtomicBool::new(false);
 
 fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -238,9 +261,10 @@ struct Told {
     cameras: VecDeque<Camera>,
     mirrored: VecDeque<Mirrored>,
     water: Option<Water>,
+    glass: Option<glass::Glass>,
 }
 
-static TOLD: Mutex<Told> = Mutex::new(Told { surfaces: VecDeque::new(), cameras: VecDeque::new(), mirrored: VecDeque::new(), water: None });
+static TOLD: Mutex<Told> = Mutex::new(Told { surfaces: VecDeque::new(), cameras: VecDeque::new(), mirrored: VecDeque::new(), water: None, glass: None });
 
 fn keep<T>(all: &mut VecDeque<T>, one: T) {
     if all.len() >= 32 {
@@ -288,6 +312,11 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::draw`], right behind it.
     pub(super) unsafe fn tell_of_rays(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's.
+        unsafe {
+            self.rays_begin(pipe);
+            self.tell_of_glass(pipe);
+        }
         let draw = pipe == Pipe::Graphics;
         let [compute, vertex, pixel] = self.hashes();
         if compute.is_some_and(|c| WATER.contains(&c)) {
@@ -388,13 +417,15 @@ pub(super) struct Found {
     surfaces: [Arc<Tex>; 3],
     mirrored: Option<[Arc<Tex>; 2]>,
     water: Option<[Arc<Tex>; 3]>,
+    /// What stands before the surfaces.
+    glass: Option<glass::Pane>,
     depth: Arc<Tex>,
 }
 
 impl Found {
     /// All that is read of the engine's.
     pub(super) fn textures(&self) -> impl Iterator<Item = &Arc<Tex>> {
-        self.surfaces.iter().chain(self.mirrored.iter().flatten()).chain(self.water.iter().flatten())
+        self.surfaces.iter().chain(self.mirrored.iter().flatten()).chain(self.water.iter().flatten()).chain(self.glass.iter().flat_map(glass::Pane::textures))
     }
 }
 
@@ -446,7 +477,31 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, String> {
     let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let (view, sure) = camera(told, w, now).ok_or("the engine's camera is not found")?;
-    Ok(Found { view, sure, surfaces: textures, mirrored: mirrored(told, w, now), water: water(told, w, now), depth: w.depth.clone() })
+    let mirrored = mirrored(told, w, now);
+    // (It costs the picture nothing: it is made as if there was none.)
+    let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
+    Ok(Found { view, sure, surfaces: textures, mirrored, water: water(told, w, now), glass, depth: w.depth.clone() })
+}
+
+/// One of the guides beyond the surfaces is not to be had: said once for each.
+fn lacks<T>(what: &'static str, why: &str) -> Option<T> {
+    static SAID: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let mut said = held(&SAID);
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::warn!("Ray Reconstruction: goes without the guides of {what}: {why}");
+    }
+    None
+}
+
+/// The first picture that has one of them.
+fn has(what: &'static str) {
+    static SAID: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let mut said = held(&SAID);
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::info!("Ray Reconstruction: knows of {what}");
+    }
 }
 
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -609,6 +664,8 @@ pub(super) fn mask_format(mask: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
 struct Made {
     pass: Option<Pass>,
     guides: Option<([u32; 2], Guides)>,
+    /// The depth the mirrored rays began at, as large as the guides.
+    reflector: Option<ID3D12Resource>,
     /// Those that lists on their way may still use.
     left: Vec<(Instant, Vec<ID3D12Resource>)>,
     /// Whether programs may read and write pictures of this format in their place.
@@ -678,6 +735,7 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if all.guides.as_ref().is_some_and(|(of, _)| *of != render) {
         all.left.extend(all.guides.take().map(|(_, g)| (Instant::now(), g.all().chain(&g.round).cloned().collect())));
+        all.left.extend(all.reflector.take().map(|r| (Instant::now(), vec![r])));
     }
     let pixels = u64::from(render[0]) * u64::from(render[1]);
     if all.guides.is_none() {
@@ -724,6 +782,9 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
             found.water.is_some(),
             with.masks.map(|m| m.and_then(|m| mask_format(m, render)).map(|f| f.0))
         );
+    }
+    if found.glass.is_some() && all.reflector.is_none() {
+        all.reflector = Some(texture(device, render, glass::DEPTH)?);
     }
     let (Some(pass), Some((_, guides))) = (&mut all.pass, &all.guides) else { return Err("no guides".into()) };
     let seen = |t: &'_ Arc<Tex>, format: u32| t.view_format(format, false, 0).map(|f| DXGI_FORMAT(f as i32)).unwrap_or_else(|| plain(DXGI_FORMAT(t.format as i32)));
@@ -773,6 +834,17 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let turned = || guides.all().chain(Some(&with.picture.resource).filter(|_| in_place));
     turned().for_each(|g| turn(list, g, Is::Home, Is::Written));
     pass.run_some(device, list, &words, &reads, &writes, render.map(|s| s.div_ceil(8)));
+    if let (Some(pane), Some(reflector)) = (&found.glass, &all.reflector) {
+        // (They are read again where glass stands.)
+        guides.surfaces.iter().for_each(|g| turn(list, g, Is::Written, Is::Written));
+        turn(list, reflector, Is::Home, Is::Written);
+        let depth = (&found.depth.resource, DXGI_FORMAT(depth as i32));
+        match glass::record(device, list, pane, &found.view, depth, &guides.surfaces, reflector, render) {
+            Ok(()) => has("glass"),
+            Err(why) => _ = lacks::<()>("glass", &why),
+        }
+        turn(list, reflector, Is::Written, Is::Home);
+    }
     turned().for_each(|g| turn(list, g, Is::Written, Is::Home));
     Ok(guides.clone())
 }
