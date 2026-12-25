@@ -7,6 +7,8 @@ Direct3D 12 through a renderer written for it, with the PC features built in.
 It carries on what VODKA and Polka had (the settings menu, the speed panel, the keys, Reflex and Frame Warp, the tree distance fix)
 and is built on the native work of Suspect and Darner.
 
+Latest release: [Polka native v1.0.0](https://github.com/tomk134/polka/releases/tag/v1.0.0-native).
+
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
 ## What is in it
