@@ -195,6 +195,8 @@ name = "darner-native"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "darner-game",
+ "darner-overlay",
  "darner-pc",
  "mimalloc",
 ]

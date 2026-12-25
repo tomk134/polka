@@ -11,22 +11,22 @@ use super::super::paint::Canvas;
 /// The colours of every box.
 pub(super) mod theme {
     use super::Colour;
-    pub const BG: Colour = [17, 13, 28];
-    pub const BORDER: Colour = [58, 43, 82];
-    pub const DIVIDER: Colour = [42, 32, 61];
-    pub const GRAPH_BG: Colour = [24, 18, 40];
+    pub const BG: Colour = [20, 18, 16];
+    pub const BORDER: Colour = [67, 59, 53];
+    pub const DIVIDER: Colour = [42, 37, 34];
+    pub const GRAPH_BG: Colour = [28, 25, 23];
     /// The bar on top runs from one to the other.
-    pub const PINK: Colour = [255, 79, 163];
-    pub const CYAN: Colour = [92, 235, 255];
+    pub const PINK: Colour = [249, 115, 22];
+    pub const CYAN: Colour = [253, 186, 116];
     /// On; changed; too much.
-    pub const MINT: Colour = [92, 255, 184];
-    pub const AMBER: Colour = [255, 184, 92];
-    pub const CORAL: Colour = [255, 110, 140];
+    pub const MINT: Colour = [74, 222, 128];
+    pub const AMBER: Colour = [251, 191, 36];
+    pub const CORAL: Colour = [248, 113, 113];
     /// A value, the name beside it, and what matters less.
-    pub const TEXT: Colour = [232, 226, 244];
-    pub const LABEL: Colour = [198, 190, 218];
-    pub const MUTED: Colour = [146, 136, 172];
-    pub const SHADOW: Colour = [5, 3, 10];
+    pub const TEXT: Colour = [245, 242, 238];
+    pub const LABEL: Colour = [214, 207, 199];
+    pub const MUTED: Colour = [168, 159, 150];
+    pub const SHADOW: Colour = [4, 3, 3];
 }
 
 /// The scale of a box in percent for a picture so many lines high.

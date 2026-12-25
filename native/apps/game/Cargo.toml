@@ -23,8 +23,14 @@ path = "src/main.rs"
 name = "Polka"
 path = "src/polka.rs"
 
+[[bin]]
+name = "polka-core"
+path = "src/polka_core.rs"
+
 [dependencies]
 blake3.workspace = true
+darner-game.workspace = true
+darner-overlay.workspace = true
 darner-pc.workspace = true
 mimalloc.workspace = true
 

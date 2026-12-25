@@ -458,7 +458,7 @@ mod tests {
     fn what_making_a_picture_costs() {
         use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_DESC, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap};
         let Some(gpu) = Gpu::get() else { return };
-        let path = std::env::var("POLKA_TEST_PICTURES").unwrap_or_else(|_| r"C:\Games\Polka\home\cache\pipelines\pc\pictures.bin".into());
+        let path = std::env::var("POLKA_TEST_PICTURES").unwrap_or_else(|_| r"C:\Games\Polka-Native\home\cache\pipelines\pc\pictures.bin".into());
         let all = read(&std::fs::read(path).unwrap()).unwrap();
         let memory = || {
             use windows::Win32::Graphics::Dxgi::*;

@@ -9,7 +9,7 @@ pub(super) const GRAPHS: usize = 4;
 pub(super) const HISTORY: usize = 240;
 const GRAPH_LOOKS: [(&str, Colour); GRAPHS] = [("FPS/60", theme::CYAN), ("CPU", theme::PINK), ("RAM", theme::AMBER), ("VRAM", theme::MINT)];
 /// The ground of a bar beyond its mark.
-const OVER_BG: Colour = [64, 22, 40];
+const OVER_BG: Colour = [64, 28, 12];
 const WIDTH: u32 = 264;
 /// The short name of the small parts together.
 pub(super) const OTHER: &str = "OTH";
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!((at, texels.len()), (size(&of, 117), (at[0] * at[1]) as usize));
         assert!(texels.iter().all(|t| t >> 24 == 255));
         let part = |t: u32| [t >> 16 & 255, t >> 8 & 255, t & 255];
-        assert_eq!((part(texels[0]), part(texels[at[0] as usize - 1])), ([255, 79, 163], [92, 235, 255]));
+        assert_eq!((part(texels[0]), part(texels[at[0] as usize - 1])), ([249, 115, 22], [253, 186, 116]));
         // Its ground alone lets something through.
         let (_, half) = paint(&of, 117, 0.5).unwrap();
         let ground = |of: &[u32]| of.iter().filter(|&&t| t >> 24 == 128).count();

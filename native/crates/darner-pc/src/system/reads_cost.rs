@@ -35,7 +35,7 @@ fn game() -> PathBuf {
 }
 
 fn kept() -> PathBuf {
-    folder("POLKA_TEST_STORE", r"C:\Games\Polka\home\cache\dstorage")
+    folder("POLKA_TEST_STORE", r"C:\Games\Polka-Native\home\cache\dstorage")
 }
 
 fn open(path: &Path, name: &str) -> &'static File {

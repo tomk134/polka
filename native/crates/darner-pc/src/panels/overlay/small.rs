@@ -7,8 +7,8 @@ use super::super::paint::Canvas;
 use super::draw::{wide, width};
 
 const WHITE: Colour = [255, 255, 255];
-const LABEL: Colour = [213, 162, 212];
-const SHOWN: Colour = [253, 116, 175];
+const LABEL: Colour = [214, 207, 199];
+const SHOWN: Colour = [249, 115, 22];
 /// It is laid out for a screen so many lines high.
 const LINES: f32 = 941.0;
 /// How large its text is there, how much larger the figures are, and the room at both ends.

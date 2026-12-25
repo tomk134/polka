@@ -25,30 +25,30 @@ pub(in crate::panels) const UI: &str = "Bahnschrift";
 pub(in crate::panels) mod theme {
     use super::Rgb;
     /// The box's background, its border, and the line between its parts.
-    pub const BG: Rgb = (17, 13, 28);
-    pub const BORDER: Rgb = (58, 43, 82);
-    pub const DIVIDER: Rgb = (42, 32, 61);
+    pub const BG: Rgb = (20, 18, 16);
+    pub const BORDER: Rgb = (67, 59, 53);
+    pub const DIVIDER: Rgb = (42, 37, 34);
     /// The bar behind the row picked, and behind a graph.
-    pub const ROW_HI: Rgb = (35, 26, 56);
-    pub const GRAPH_BG: Rgb = (24, 18, 40);
+    pub const ROW_HI: Rgb = (38, 34, 31);
+    pub const GRAPH_BG: Rgb = (28, 25, 23);
     /// The two accents: the bar on top runs from one to the other.
-    pub const PINK: Rgb = (255, 79, 163);
-    pub const CYAN: Rgb = (92, 235, 255);
+    pub const PINK: Rgb = (249, 115, 22);
+    pub const CYAN: Rgb = (253, 186, 116);
     /// On and live; changed and notes; warnings.
-    pub const MINT: Rgb = (92, 255, 184);
-    pub const AMBER: Rgb = (255, 184, 92);
-    pub const CORAL: Rgb = (255, 110, 140);
+    pub const MINT: Rgb = (74, 222, 128);
+    pub const AMBER: Rgb = (251, 191, 36);
+    pub const CORAL: Rgb = (248, 113, 113);
     /// Text, a label beside a value, and what matters less (hints, off, the link).
-    pub const TEXT: Rgb = (232, 226, 244);
-    pub const LABEL: Rgb = (198, 190, 218);
-    pub const MUTED: Rgb = (146, 136, 172);
+    pub const TEXT: Rgb = (245, 242, 238);
+    pub const LABEL: Rgb = (214, 207, 199);
+    pub const MUTED: Rgb = (168, 159, 150);
     /// The shadow under every text.
-    pub const SHADOW: Rgb = (5, 3, 10);
+    pub const SHADOW: Rgb = (4, 3, 3);
     /// White, laid over at a part (the settings menu's action bar: its pills' outline, the
     /// focus' fill, a menu's border and dividers).
     pub const WHITE: Rgb = (255, 255, 255);
     /// The ground of a menu opened from the settings menu's action bar.
-    pub const MENU_BG: Rgb = (27, 21, 43);
+    pub const MENU_BG: Rgb = (28, 25, 23);
 }
 
 /// The scale of every box in percent for a picture `height` lines high: 100 at about 920
