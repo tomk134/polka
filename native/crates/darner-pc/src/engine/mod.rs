@@ -13,6 +13,7 @@ pub mod budget;
 pub mod crowds;
 pub mod cutscene_bars;
 mod even_step;
+mod hair;
 pub(crate) mod full_rays;
 mod node_lock;
 mod node_wait;
@@ -110,6 +111,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     shadow_reach::install(base);
     shadow_raster::install(base);
     even_step::install(base);
+    // SAFETY: by contract.
+    unsafe { hair::install(base) };
     node_lock::install(crate::title::BUILD, base);
     node_wait::install(crate::title::BUILD, base);
     kind_lookup::install(base);
