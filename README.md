@@ -1,11 +1,7 @@
-# Polka (native)
+# Polka
 
-Polka is a continuation of the VODKA project, taken one step further: instead of a translation layer that runs the console
-build of the game, this branch is a native Windows port. The game's own code runs as a Windows program and draws straight on
-Direct3D 12 through a renderer written for it, with the PC features built in.
-
-It carries on what VODKA and Polka had (the settings menu, the speed panel, the keys, Reflex and Frame Warp, the tree distance fix)
-and is built on the native work of Suspect and Darner.
+Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
+through a renderer written for it. There is no translation layer in between.
 
 Latest release: [Polka native v1.0.0](https://github.com/tomk134/polka/releases/tag/v1.0.0-native).
 
@@ -15,7 +11,7 @@ Latest release: [Polka native v1.0.0](https://github.com/tomk134/polka/releases/
 
 - Native Direct3D 12 renderer: the game's draws, shaders and ray structures go to the card directly.
 - NVIDIA DLSS (DLAA and upscaling), Ray Reconstruction, DLSS frame generation up to 4x, Reflex and Frame Warp.
-- VODKA's settings menu (F10), speed panel (F9: off, compact, full) and notices (F11 dismisses one), under Polka's name.
+- Settings menu (F10), speed panel (F9: off, compact, full) and notices (F11 dismisses one).
   The full speed panel also says how the picture is made (resolution, DLAA or upscaling, Ray Reconstruction, frame generation, Reflex)
   and how the card's memory stands.
 - Trees and plants drawn three times as far, so they do not pop in.
@@ -76,14 +72,11 @@ compiles the shaders; `Polka.cmd -NoFG` starts without frame generation.
 
 ## Credits and licence
 
-GPL-3.0-or-later (see `LICENSE`). Polka stands on the work of these projects, whose code is used here under the same licence:
+GPL-3.0-or-later (see `LICENSE`). Polka uses code from these projects under the same licence:
 
-- **VODKA** (skuza and contributors): the layer Polka began as, its menu and panels (`native/crates/darner-overlay` comes from
-  VODKA's `larp-overlay`), Reflex and Frame Warp work, the tree fix.
-- **Suspect** (DKSus17): the base this native port was made from.
+- **Suspect** (DKSus17): the base this port was made from.
 - **Darner** (TrustNo1): the native engine and renderer.
+- **VODKA** (skuza and contributors): the menu and panels (`native/crates/darner-overlay`), Reflex and Frame Warp work, the tree fix.
 - **Tequila** (recompdev), **Coroq** (InternalEXE), **Fidelity**, **Nerr**, **Hustler** and **CoinTosser**: fixes and renderer
   work taken from each; the files say where.
 - **Beer / larp-more-better**: the Ray Reconstruction hand-off ideas.
-
-The older, VODKA-based Polka is on the `main` branch.
