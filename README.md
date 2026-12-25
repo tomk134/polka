@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Latest release: [Polka native v1.0.0](https://github.com/tomk134/polka/releases/tag/v1.0.0-native).
+Latest release: [Polka native v1.0.1](https://github.com/tomk134/polka/releases/tag/v1.0.1-native).
 
 The port's source is on the [`native`](https://github.com/tomk134/polka/tree/native) branch (paths below are from there). This branch holds the older, layer-based Polka (last release v0.7.7-polka.2), which is no longer worked on.
 
@@ -17,6 +17,7 @@ The port's source is on the [`native`](https://github.com/tomk134/polka/tree/nat
   The full speed panel also says how the picture is made (resolution, DLAA or upscaling, Ray Reconstruction, frame generation, Reflex)
   and how the card's memory stands.
 - Trees and plants drawn three times as far, so they do not pop in.
+- Raw reflections for Ray Reconstruction: a ray for every pixel, mirrored light as bright as the engine makes it, and glass.
 - Mouse and keyboard, Xbox and PlayStation controllers.
 
 ## State
@@ -24,7 +25,6 @@ The port's source is on the [`native`](https://github.com/tomk134/polka/tree/nat
 - **NVIDIA RTX cards only.** Nothing here was written or tried for AMD or Intel cards.
 - Tried on one PC only (Ryzen 7 9800X3D, RTX 5070 Ti, Windows 11). Expect rough edges on anything else.
 - The question box, the text box, the menus on the settings' bottom bar and the achievements page still have the older look.
-- DLSS upscaling (Quality) crashed once in NVIDIA's driver about a minute into a session; native DLAA has run for longer without that.
 
 ## Building
 
@@ -35,7 +35,7 @@ cd native
 cargo build --release -p darner-native
 ```
 
-That makes `darner_native.dll` and `darner-native.exe` in `native/target/release`.
+That makes `Polka.exe`, `darner_native.dll` and `darner-native.exe` in `native/target/release`.
 
 The shader pack (`render.pack`, with `render.pipelines` beside it) holds the game's programs in PC form. They are content of the
 game, so nobody can hand them to you: each PC makes its own from its owner's game files. `native/docs/MAKING_THE_PACK.md` says how.
@@ -45,8 +45,7 @@ game, so nobody can hand them to you: each PC makes its own from its owner's gam
 Make a folder with:
 
 ```
-Polka.cmd            (from launcher/)
-launch.ps1           (from launcher/)
+Polka.exe
 bin\darner_native.dll
 bin\darner-native.exe
 bin\render.pack
@@ -56,8 +55,15 @@ dlss\                        (optional: NVIDIA's DLSS files)
 streamline\                  (optional: NVIDIA Streamline)
 ```
 
-Start `Polka.cmd`. The first time it asks for the folder of your copy of the game and remembers it. `Polka.cmd -Prepare` only
-compiles the shaders; `Polka.cmd -NoFG` starts without frame generation.
+Start `Polka.exe`. The first time it asks for the folder of your copy of the game and remembers it (`polka-game.txt`). It makes the
+game's Windows program from your copy, and settings, saves and caches go to `home\` beside it. If something is missing it says what.
+
+| Option | What |
+|---|---|
+| `--game <folder>` | another copy of the game |
+| `--prepare [threads]` | only compiles the shaders, then ends |
+| `--no-fg` | without frame generation |
+| `--intro` | with the intro films |
 
 ## Keys
 
