@@ -262,6 +262,7 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
             unsafe {
                 super::rr::filters_off(base);
                 crate::engine::full_rays::install(base);
+                crate::engine::full_rays::reach(base);
             }
         }
     }

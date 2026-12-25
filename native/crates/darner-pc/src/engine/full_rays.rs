@@ -104,6 +104,47 @@ pub(crate) unsafe fn install(base: usize) {
     }
 }
 
+/// In a row: three distances in metres, one each for the solid things', the water's and the glass's reflections. 50 in every row that traces.
+/// (What they bound is not read from the engine's code yet: things come into the reflections at about that distance from the camera.)
+const REACH: usize = 0xDC;
+const REACH_TITLE: f32 = 50.0;
+/// Without `POLKA_RAY_REACH`, in metres.
+const REACH_USUAL: &str = "150";
+const REACH_MOST: f32 = 500.0;
+
+/// `POLKA_RAY_REACH=<metres>` (150 without it; 50 is the title's and leaves the table alone): the rows' three distances.
+///
+/// # Safety
+/// As [`install`].
+pub(crate) unsafe fn reach(base: usize) {
+    let text = std::env::var("POLKA_RAY_REACH").unwrap_or_else(|_| REACH_USUAL.into());
+    let asked = match text.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v > REACH_TITLE => v.min(REACH_MOST),
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!("reflections' reach: POLKA_RAY_REACH={text:?} is not a number ({error}); it stays the title's");
+            return;
+        }
+    };
+    let bytes = |v: f32| -> [u8; 12] { [v.to_le_bytes(), v.to_le_bytes(), v.to_le_bytes()].concat().try_into().expect("twelve bytes") };
+    let (title, ours) = (bytes(REACH_TITLE), bytes(asked));
+    let mut rows = 0;
+    for n in 0..=CONSOLES {
+        let at = base + ROWS + n * ROW + REACH;
+        // SAFETY: by contract: the engine's table, which nobody reads yet. A row with other values stays.
+        unsafe {
+            if (at as *const [u8; 12]).read_unaligned() != title {
+                continue;
+            }
+            match darner_loader::patch(at, &title, &ours) {
+                Ok(()) => rows += 1,
+                Err(e) => tracing::warn!("reflections' reach: row {n} stays at the title's: {e}"),
+            }
+        }
+    }
+    tracing::info!("reflections' reach: {rows} rows of the title's table say {asked} m where they said {REACH_TITLE}");
+}
+
 /// # Safety
 /// As [`install`].
 unsafe fn place(base: usize, all: bool) -> Result<(), String> {

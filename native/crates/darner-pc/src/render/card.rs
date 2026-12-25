@@ -209,17 +209,21 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     Some([said.CurrentUsage, said.Budget])
 }
 
-/// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
+/// The cards of this PC: NVIDIA's first, the largest before the others, then as Windows wants them for a game.
 fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     // SAFETY: plain creations and queries.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("the list of graphics cards"))?;
         let all = (0..).map_while(|i| factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok());
-        Ok(all
+        let mut cards: Vec<_> = all
             .filter_map(|card| card.GetDesc1().ok().map(|said| (card, said)))
             // (Windows lists a program that draws on the processor among them.)
             .filter(|(_, said)| said.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-            .collect())
+            .collect();
+        // Windows has put a processor's own graphics before an RTX 4090 (a screen on the mainboard's plug, or its setting for the program): NVIDIA's
+        // come first, and of those the one with the most memory. Otherwise Windows' order stays.
+        cards.sort_by_key(|(_, said)| (said.VendorId != driver_profile::NVIDIA, std::cmp::Reverse(said.DedicatedVideoMemory)));
+        Ok(cards)
     }
 }
 

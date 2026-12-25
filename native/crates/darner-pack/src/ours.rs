@@ -31,10 +31,10 @@ pub(crate) struct Ours {
 /// the heap: on NVIDIA's cards the pack takes the translation as well. (Those that trace rays: the translator puts
 /// the queries in the place of the walks itself.) Not here: what the ready pack has by hand
 /// too; the two programs of the shadow atlas, whose layout five more of ours share; and the water's two with guards against broken values.
+/// (0873f80dd84a3c5c was here: ours traces the sun's shadow for every hit of a reflection, which the translation leaves to the shadow maps.)
 /// (1f1fbd86759b3da2 was here: its translation gives wrong masks where a tile shows two objects, and takes six times as long.)
-const TRANSLATED: [u64; 17] = [
+const TRANSLATED: [u64; 16] = [
     0x07fb_4c72_3c42_41ed,
-    0x0873_f80d_d84a_3c5c, // rays
     0x0908_c3a8_5098_c08c,
     0x1369_8681_2880_cead,
     0x32ed_072b_9f84_5048, // rays

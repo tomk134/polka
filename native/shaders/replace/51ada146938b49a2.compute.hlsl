@@ -400,8 +400,11 @@ void comp_main()
                 uint _1105 = asuint(_1102) | asuint(_1083);
                 _1117 = (_449 && (_450 && (1.0f > mad(((_1105 & 2147483647u) == 0u) ? asfloat(_1105) : min(_1102, _1083), 16.666667938232421875f, -7.0f)))) ? 4294967295u : 0u;
             }
-            bool _1118 = 4294967295u == _918;
-            bool _1119 = _113.y == 0u;
+            // Not the title's: it leaves a hit seen on the screen to the shadow maps, and by a root constant
+            // every hit they cover. Each hit is traced against the first structure here; the second is still
+            // left out where the shadow maps are (its simpler shapes would shadow the real ones).
+            bool _1118 = false;
+            bool _1119 = false;
             bool _1120 = 4294967295u == _1117;
             if (!(_1118 ? _1120 : (_1120 && _1119)))
             {

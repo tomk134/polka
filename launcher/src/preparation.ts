@@ -21,6 +21,31 @@ const preparedProfiles = new Map<string, string>()
 let preparedInputs: string | undefined
 let launchAfter = false
 
+// What was prepared outlives the launcher: the cache on disk does too.
+const KEPT = 'polka.prepared'
+
+function remember(): void {
+  try {
+    localStorage.setItem(KEPT, JSON.stringify({ inputs: preparedInputs ?? null, profiles: [...preparedProfiles] }))
+  } catch (error) {
+    console.error('preparation: remember: what was prepared could not be kept:', error)
+  }
+}
+
+function recall(): void {
+  try {
+    const kept = localStorage.getItem(KEPT)
+    if (!kept) return
+    const { inputs, profiles } = JSON.parse(kept) as { inputs: string | null; profiles: [string, string][] }
+    preparedInputs = inputs ?? undefined
+    for (const [profile, settings] of profiles) preparedProfiles.set(profile, settings)
+  } catch (error) {
+    console.error('preparation: recall: what was prepared could not be read:', error)
+  }
+}
+
+recall()
+
 function shadersReady(profile?: string): boolean {
   if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile)
   return !!preparedInputs && preparedInputs === preparationInputs()
@@ -38,6 +63,7 @@ function beginPreparation(): void {
   activeInputs = { paths: preparationPaths(), settings: preparationInputs(), profile: state.config.launch.console }
   preparedProfiles.delete(activeInputs.profile)
   preparedInputs = undefined
+  remember()
 }
 
 // Consume the one-shot request even on cancellation, failure or a path change.
@@ -56,6 +82,7 @@ function finishPreparation(): boolean {
   if (state.shaderStats.newlyTranslated != null) {
     preparedInputs = inputs.settings
     preparedProfiles.set(inputs.profile, inputs.settings)
+    remember()
   }
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }

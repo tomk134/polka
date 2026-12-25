@@ -914,7 +914,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "rr_raw",
         page: Page::Picture,
-        label: "Raw reflections",
+        label: "Beer RR (raw reflections)",
         about: "Ray Reconstruction gets reflections as the rays give them. Off: the game's own filters smooth them first, which is softer.",
         target: Target::RrRaw,
         choices: SWITCH,

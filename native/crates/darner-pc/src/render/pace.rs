@@ -38,6 +38,31 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
     }
 }
 
+/// A frame's length for a screen whose refreshes are all as long (`POLKA_EVEN_FRAMES=1`): with generated pictures, 58 of them a second on a
+/// screen of 100 refreshes stay for one refresh, then two, and a turn of the camera jumps. So a frame is as long as so many refreshes that each
+/// of its pictures, made and generated, stays for a whole number of them: with one generated picture and 100 refreshes, four (25 frames, 50
+/// pictures a second). `every` if that is next to what was asked for anyway, or nothing is known.
+fn even_length(every: Duration, refresh: Option<Duration>, pictures: u32) -> Duration {
+    let Some(refresh) = refresh.filter(|r| !r.is_zero()) else { return every };
+    if pictures < 2 {
+        return every;
+    }
+    let unit = refresh.as_secs_f64() * f64::from(pictures);
+    let fit = unit * (every.as_secs_f64() / unit - 0.03).ceil().max(1.0);
+    if (fit - every.as_secs_f64()).abs() < 0.03 * every.as_secs_f64() { every } else { Duration::from_secs_f64(fit) }
+}
+
+/// [`length`], and [`even_length`] where the player asks for it.
+fn fitted(asked: Duration, cap: Option<u32>) -> Duration {
+    static EVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let every = length(asked, cap);
+    if !*EVEN.get_or_init(|| std::env::var("POLKA_EVEN_FRAMES").is_ok_and(|v| v.trim() == "1")) {
+        return every;
+    }
+    let Some(refresh) = super::refresh::period() else { return every };
+    even_length(every, Some(refresh), super::generate::wanted().map_or(1, |made| made + 1))
+}
+
 /// The picture's turns lately, for a start that does not come right behind a long frame's.
 #[derive(Default)]
 struct Even {
@@ -129,7 +154,7 @@ impl Pace {
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
-        let every = length(asked, (self.cap)());
+        let every = fitted(asked, (self.cap)());
         {
             let mut c = self.clock();
             c.asked = asked;
@@ -146,8 +171,11 @@ impl Pace {
             let mut c = self.clock();
             let now = Instant::now();
             // (The player may have changed it.)
-            let every = length(c.asked, (self.cap)());
+            let every = fitted(c.asked, (self.cap)());
             if every != c.every {
+                if every.abs_diff(c.every) > Duration::from_millis(1) {
+                    tracing::info!("pace: a frame every {every:?} and no longer every {:?}", c.every);
+                }
                 c.set(every, now);
             }
             let (tick, left) = c.next(place, limit, now);
@@ -210,6 +238,19 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_frame_fits_the_refreshes_of_a_screen_that_has_them_all_alike() {
+        let (thirtieth, us) = (Duration::from_micros(33_333), |d: Duration| d.as_micros() / 100);
+        // 100 refreshes, one generated picture: four refreshes a frame.
+        assert_eq!(us(even_length(thirtieth, Some(Duration::from_micros(9961)), 2)), 398);
+        // 60 and 120 refreshes: a thirtieth fits as it is.
+        assert_eq!(even_length(thirtieth, Some(Duration::from_micros(16_667)), 2), thirtieth);
+        assert_eq!(even_length(thirtieth, Some(Duration::from_micros(8333)), 2), thirtieth);
+        // No generated pictures, or no screen that is known: as asked.
+        assert_eq!(even_length(thirtieth, Some(Duration::from_micros(9961)), 1), thirtieth);
+        assert_eq!(even_length(thirtieth, None, 2), thirtieth);
+    }
 
     #[test]
     fn a_frame_is_as_long_as_the_engine_and_the_player_want() {

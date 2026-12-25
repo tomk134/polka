@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::{IDXGIOutput, IDXGISwapChain3};
 use windows::core::Interface;
 
+/// How long a refresh of the screen takes, in nanoseconds, as it was measured last. Nought: not known.
+static PERIOD: AtomicU64 = AtomicU64::new(0);
+
+/// See [`PERIOD`].
+pub(super) fn period() -> Option<Duration> {
+    Some(PERIOD.load(Relaxed)).filter(|&n| n > 0).map(Duration::from_nanos)
+}
+
 /// Nought: not at all; less: as few as go.
 static PACE: AtomicI32 = AtomicI32::new(0);
 static INTERVAL: AtomicU32 = AtomicU32::new(0);
@@ -123,6 +131,7 @@ impl Paced {
         // SAFETY: a plain question.
         let screen = unsafe { chain.GetContainingOutput() }.ok();
         let refresh = screen.as_ref().and_then(measured);
+        PERIOD.store(refresh.map_or(0, |r| r.as_nanos() as u64), Relaxed);
         let refreshes = match (refresh, wish) {
             (Some(refresh), ..0) => (1.0 / 30.0 / refresh.as_secs_f64()).round().max(1.0) as u32,
             _ => wish.max(1) as u32,

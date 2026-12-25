@@ -18,8 +18,8 @@ const BATCH_DISPLACED: usize = 8;
 const DEF_LOD: usize = 0x60;
 const DEF_INSTANCES: usize = 0x168;
 
-/// Without the variable: Polka's own distance.
-const USUAL: &str = "3";
+/// Without the variable: as the game has them.
+const USUAL: &str = "2";
 
 static BATCH_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TREE_FIX_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
@@ -79,7 +79,7 @@ unsafe fn scale_batch_def(def: usize) {
     }
 }
 
-/// Detours the batch init in the image at `base` (`POLKA_TREE_DISTANCE`, 3 without it, 1 leaves them). Call before the
+/// Detours the batch init in the image at `base` (`POLKA_TREE_DISTANCE`, without it 1, which leaves them). Call before the
 /// title runs.
 pub(super) fn install(base: usize) {
     let text = std::env::var("POLKA_TREE_DISTANCE").unwrap_or_else(|_| USUAL.into());

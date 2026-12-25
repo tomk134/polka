@@ -19,7 +19,9 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod shadow_raster;
 mod shadow_reach;
+mod tree_detail;
 mod tree_distance;
+mod truekeys;
 pub mod effects;
 pub mod first_person;
 mod instances;
@@ -108,11 +110,13 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     cutscene_bars::install(base);
     // (Polka's: each leaves the engine as it is where its code is another one.)
     tree_distance::install(base);
+    tree_detail::install(base);
     shadow_reach::install(base);
     shadow_raster::install(base);
     even_step::install(base);
     // SAFETY: by contract.
     unsafe { hair::install(base) };
+    truekeys::install();
     node_lock::install(crate::title::BUILD, base);
     node_wait::install(crate::title::BUILD, base);
     kind_lookup::install(base);

@@ -19,7 +19,7 @@ const LAYERS: usize = 0x84D_DBE0;
 const FIRST: f32 = 0.4;
 
 /// Without the variable, in metres.
-const USUAL: &str = "10";
+const USUAL: &str = "20";
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -61,7 +61,7 @@ extern "system" fn split(bend: f32) {
     }
 }
 
-/// Detours the split in the image at `base` (`POLKA_SHADOW_REACH`, 10 without it, 0 leaves them). Call before the
+/// Detours the split in the image at `base` (`POLKA_SHADOW_REACH`, 0 without it, which leaves them). Call before the
 /// title runs.
 pub(super) fn install(base: usize) {
     let text = std::env::var("POLKA_SHADOW_REACH").unwrap_or_else(|_| USUAL.into());
