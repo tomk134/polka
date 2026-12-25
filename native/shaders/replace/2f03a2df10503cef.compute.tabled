@@ -1,0 +1,6 @@
+# alone: the program has no other form.
+# The registers this program takes with DARNER_PACK_TABLES, as the translator chooses them.
+# user: dword of the user data, what it holds. constants, raw, view, unordered: register, root parameter, entry of its table;
+# behind a raw one the end of the bytes read, behind the last two the kind of view.
+user 4 table 0
+user 5 table 1

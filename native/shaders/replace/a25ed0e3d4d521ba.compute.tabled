@@ -1,0 +1,7 @@
+# The registers a25ed0e3d4d521ba.compute.hlsl takes with DARNER_PACK_TABLES, as the translator chooses them for the program.
+# user: dword of the user data, what it holds. raw, unordered: register, root parameter, entry of its table; behind a raw one the end of
+# the bytes read, behind the other the kind of view.
+user 7 shifts
+raw 128 1 0 172
+unordered 0 1 2 4
+unordered 1 1 1 4

@@ -1,0 +1,15 @@
+# The registers 1f1fbd86759b3da2.compute.hlsl takes with DARNER_PACK_TABLES, as the translator chooses them for the program.
+# user: dword of the user data, what it holds. constants, view, unordered: register, root parameter, entry of its table; behind the
+# last two the kind of view.
+user 7 group
+user 8 shifts
+constants 128 1 4
+view 0 0 17 11
+view 1 0 40 11
+view 2 0 30 11
+view 3 0 43 11
+view 4 0 59 130
+view 5 1 1 130
+unordered 0 0 108 11
+unordered 1 1 3 11
+unordered 2 1 2 11

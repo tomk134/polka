@@ -1,0 +1,30 @@
+[package]
+name = "darner-pack"
+description = "Makes render.pack: the game's programs as PC programs, from the player's own files (native/docs/MAKING_THE_PACK.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "make-pack"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+darner-archive.workspace = true
+darner-shader.workspace = true
+
+# What a program costs on the card (`cost.rs`, tests alone).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true
