@@ -1,5 +1,14 @@
 # Polka
 
+Polka is a continuation of the VODKA project. It began as VODKA with some tweaks and is now a **native Windows port**: the game's own code runs as a Windows program on a Direct3D 12 renderer written for it, instead of through a translation layer.
+
+- **Native port (current):** branch [`native`](https://github.com/tomk134/polka/tree/native), release [Polka native v1.0.0](https://github.com/tomk134/polka/releases/tag/v1.0.0-native). DLSS (DLAA and upscaling), Ray Reconstruction, frame generation up to 4x, Reflex and Frame Warp, with VODKA's menu (F10), speed panel (F9) and keys. NVIDIA RTX cards only. Its own README says how to build and start it.
+- **VODKA-based Polka (this branch, no longer worked on):** last release v0.7.7-polka.2. What follows describes that version.
+
+No game files are in this repository or in any release. You need your own copy of the game.
+
+## The VODKA-based Polka
+
 Polka is literally [VODKA](https://github.com/skuza-oss/vodka) with some tweaks. Everything below this section is VODKA's own README and applies unchanged; all credit for the layer goes to skuza and the VODKA contributors. Based on VODKA v0.7.7.
 
 What is different:
