@@ -35,10 +35,6 @@ pub struct KnownBuild {
     pub raw_reflections: &'static [CodePatch],
 }
 
-/// Three numbers of a reflections preset: one ray for four pixels, and one for each.
-const HALF_GRID: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-const FULL_GRID: &[u8] = &[0; 12];
-
 /// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Series X 1.0.2.1",
@@ -97,15 +93,8 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
-        CodePatch { name: "reflections: a ray for each pixel", rva: 0x6b4_d780, expect: HALF_GRID, write: FULL_GRID },
-        CodePatch { name: "reflections: a ray for each pixel (second)", rva: 0x6b4_d880, expect: HALF_GRID, write: FULL_GRID },
-        CodePatch { name: "reflections: a ray for each pixel (third)", rva: 0x6b4_d980, expect: HALF_GRID, write: FULL_GRID },
-        CodePatch {
-            name: "reflections: none of screen space",
-            rva: 0x359_2879,
-            expect: &[0x0f, 0x93, 0xc0],
-            write: &[0xb0, 0x00, 0x90],
-        },
+        // (A ray for each pixel and none looked for in the picture first: `darner-pc`'s `engine/full_rays.rs`, which also keeps the engine from
+        // enlarging what is at full size already and from freeing its lists twice. The same rows changed here too left that undone.)
     ],
 }];
 

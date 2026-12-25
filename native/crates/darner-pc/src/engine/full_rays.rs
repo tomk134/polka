@@ -41,6 +41,11 @@ const FREE: (usize, [u8; 16]) = (0x0358_D170, [0x41, 0x57, 0x41, 0x56, 0x41, 0x5
 /// Three pointers each: the lists of tiles before and behind the enlarging, and their views.
 const LISTS: [(usize, usize); 2] = [(0x0876_E640, 0x0876_E680), (0x0876_E660, 0x0876_E6A0)];
 
+/// Where the choice of the first pass is, as the engine has it and as ours.
+pub(crate) fn pick() -> (usize, [u8; 3], [u8; 3]) {
+    (PICK, LOOKS_FIRST, TRACES_ALL)
+}
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn freeing(_: *mut Regs) {

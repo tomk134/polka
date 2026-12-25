@@ -415,6 +415,10 @@ pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: 
 // need to be restored, never offered to the user as safe to delete.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
+    // Polka has no folder of replacement shaders: its core makes the pack from the game's own files.
+    if !dir.is_dir() && config.paths.shader_replace.as_os_str().is_empty() {
+        return Check::new("shaders", "Shader replacements", Status::Ok, "Not needed: Polka makes its shader pack from your game files.");
+    }
     let launcher_build = env!("VODKA_BUILD_ID");
     if let Some(check) = old_custom_shaders(config, root, launcher_build) {
         return check;

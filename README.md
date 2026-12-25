@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Latest release: [Polka v1.1.0](https://github.com/tomk134/polka/releases/tag/v1.1.0-native).
+Latest release: [Polka v1.1.1](https://github.com/tomk134/polka/releases/tag/v1.1.1-native).
 
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
@@ -78,6 +78,7 @@ makes the launcher (`polka-launcher.exe`, which the release calls `Polka.exe`).
 | F9 | speed panel: off, compact, full |
 | F10 | settings |
 | F11 | dismiss a notice |
+| F12 | raw reflections on and off |
 | F5 | on-foot controls for a moment |
 | F6 | lock or free the cursor |
 | F7 | switch views |

@@ -287,3 +287,71 @@ mod tests {
         assert_eq!(Thread::function(0x10), 0x10);
     }
 }
+
+/// Writes each `new` over its `old` in code that other threads may be running: all of them stand still for it, and none of them is in the
+/// middle of what changes. Either all are written or none.
+///
+/// # Safety
+/// As [`crate::detour::patch`], for each; but threads may be running that code.
+pub unsafe fn patch_while_all_stand(patches: &[(usize, &[u8], &[u8])]) -> Result<(), String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    for &(at, old, new) in patches {
+        // SAFETY: mapped code, by contract.
+        if old.is_empty() || old.len() != new.len() || unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) } != old {
+            return Err(format!("other code at {at:#x}"));
+        }
+    }
+    for _ in 0..50 {
+        let threads = Thread::others();
+        let mut stands = vec![false; threads.len()];
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        let mut free = true;
+        // SAFETY: stops threads that are not this one, writes the code and lets them go on. While any stands nothing here allocates or takes
+        // a lock one of them could have.
+        unsafe {
+            for (thread, stands) in threads.iter().zip(&mut stands) {
+                if SuspendThread(thread.handle) == u32::MAX {
+                    continue;
+                }
+                *stands = true;
+                context.0.ContextFlags = CONTEXT_FULL_AMD64;
+                if GetThreadContext(thread.handle, &mut context.0) == 0 {
+                    free = false;
+                    break;
+                }
+                let at = context.0.Rip as usize;
+                if patches.iter().any(|&(begin, old, _)| at > begin && at < begin + old.len()) {
+                    free = false;
+                    break;
+                }
+            }
+            if free {
+                for &(at, old, new) in patches {
+                    let mut before = 0u32;
+                    if VirtualProtect(at as *const _, old.len(), PAGE_EXECUTE_READWRITE, &mut before) != 0 {
+                        std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+                        VirtualProtect(at as *const _, old.len(), before, &mut before);
+                        FlushInstructionCache(GetCurrentProcess(), at as *const _, old.len());
+                    }
+                }
+            }
+            for (thread, stands) in threads.iter().zip(&stands) {
+                if *stands {
+                    ResumeThread(thread.handle);
+                }
+            }
+        }
+        if free {
+            // SAFETY: mapped code, by contract.
+            return match patches.iter().find(|&&(at, _, new)| unsafe { std::slice::from_raw_parts(at as *const u8, new.len()) } != new) {
+                None => Ok(()),
+                Some(&(at, ..)) => Err(format!("the code at {at:#x} could not be written")),
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Err("a thread stayed in the middle of that code".into())
+}

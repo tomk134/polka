@@ -155,6 +155,44 @@ pub(super) unsafe fn filters_off(base: usize) {
         tracing::info!("Ray Reconstruction: the engine's reflections: a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
     }
     RAW.store(raw, Relaxed);
+    BASE.store(base, Relaxed);
+}
+
+/// Where the program is, once its filters were looked at.
+static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// F12: the engine's own filters for mirrored light back on, or off again, while the game runs. What it is now; nothing: there was nothing
+/// to switch. (The size the reflections are traced at stays: the engine only reads it when a level is chosen.)
+pub(crate) fn switch_raw() -> Option<bool> {
+    let base = BASE.load(Relaxed);
+    let build = darner_game::identify(crate::title::BUILD)?;
+    if base == 0 {
+        return None;
+    }
+    let raw = !RAW.load(Relaxed);
+    let pick = crate::engine::full_rays::pick();
+    let all = build.denoiser_filters.iter().chain(build.raw_reflections).map(|p| (base + p.rva, p.expect, p.write)).chain([(base + pick.0, &pick.1[..], &pick.2[..])]);
+    // Those that are not yet as wanted. (One that was never taken is left as it is.)
+    let wanted: Vec<(usize, &[u8], &[u8])> = all
+        .map(|(at, stock, ours)| if raw { (at, stock, ours) } else { (at, ours, stock) })
+        // SAFETY: the program's own code, mapped for as long as it runs.
+        .filter(|&(at, from, _)| unsafe { std::slice::from_raw_parts(at as *const u8, from.len()) } == from)
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    // SAFETY: whole instructions of the engine's, each in place of one of the same length.
+    match unsafe { darner_loader::patch_while_all_stand(&wanted) } {
+        Ok(()) => {
+            RAW.store(raw, Relaxed);
+            tracing::info!("Ray Reconstruction: raw reflections {} by the key ({} places)", if raw { "on" } else { "off" }, wanted.len());
+            Some(raw)
+        }
+        Err(why) => {
+            tracing::warn!("Ray Reconstruction: raw reflections stay as they are: {why}");
+            None
+        }
+    }
 }
 
 /// The engine's reflections are the raw ones of this frame, of a ray for each pixel.

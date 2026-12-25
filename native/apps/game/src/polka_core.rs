@@ -89,7 +89,10 @@ fn watched(mut command: Command, what: &str) -> Result<(std::process::ExitStatus
             // (The pack maker: "<done> of <all>, <n> s". The game: "compiling before play: <made> of <all> compiled in ...".)
             let now = far(line, "compiling before play:").or_else(|| line.ends_with(" s").then(|| far(line, "")).flatten());
             if let Some((done, all)) = now.filter(|(_, all)| *all > 0) {
-                println!("PROGRESS {}/{all}", done.min(all));
+                // (The game also says how much of the work is done, which is what the time left depends on: the heavy pipelines come
+                // first, so their number alone makes the launcher expect many times too long.)
+                let by_work = line.find(" % of the work").and_then(|end| line[..end].rsplit(' ').next()?.parse::<u64>().ok());
+                println!("PROGRESS {}/{all}", by_work.map_or(done, |percent| all * percent.min(100) / 100).min(all));
                 last = now;
             }
         }

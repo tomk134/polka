@@ -54,6 +54,7 @@ pub use crash::{
     report_unhandled_crashes, tell_about_memory,
 };
 pub use parachute_guard::enable_parachute_guard;
+pub use stacks::patch_while_all_stand;
 pub use frame_pools::wait_for_pools;
 pub use null_field::enable_null_field_guard;
 pub use script_null::answer_gone_objects;

@@ -177,10 +177,12 @@ pub fn load(settings: std::path::PathBuf) {
 
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
-    // VODKA's keys and no others: F9 the speed panel (off, compact, full), F10 the settings, F11 sends a notice away.
+    // VODKA's keys and no others: F9 the speed panel (off, compact, full), F10 the settings, F11 sends a notice away. And Polka's F12: raw
+    // reflections on and off.
     const F9: usize = 0x78;
     const F10: usize = 0x79;
     const F11: usize = 0x7a;
+    const F12: usize = 0x7b;
     const STILL_DOWN: isize = 1 << 30;
     if THREAD.get().is_none() {
         return false;
@@ -202,13 +204,23 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F12 => {
+            if !again {
+                match crate::render::rr::switch_raw() {
+                    Some(true) => notice::brief("Raw reflections: on"),
+                    Some(false) => notice::brief("Raw reflections: off"),
+                    None => notice::brief("Raw reflections: nothing to switch"),
+                }
+            }
+            true
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN if open() || wparam == F10 => {
             if !again {
                 key(true);
             }
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F9 | F10 | F11) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F9 | F10 | F11 | F12) => {
             key(false);
             true
         }
