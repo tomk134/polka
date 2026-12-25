@@ -19,6 +19,7 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod shadow_raster;
 mod shadow_reach;
+mod rt_light;
 mod tree_detail;
 mod tree_distance;
 mod truekeys;
@@ -111,6 +112,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Polka's: each leaves the engine as it is where its code is another one.)
     tree_distance::install(base);
     tree_detail::install(base);
+    // SAFETY: by contract.
+    unsafe { rt_light::install(base) };
     shadow_reach::install(base);
     shadow_raster::install(base);
     even_step::install(base);

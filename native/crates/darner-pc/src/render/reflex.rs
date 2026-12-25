@@ -366,6 +366,53 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 /// be shown: 51 pictures a second instead of 125 (12-25). So it is on unless that is to be measured again.
 static SLEEPS: Switch = Switch::new("POLKA_REFLEX_SLEEP", "the game's tick waits as long as the driver says (Reflex)");
 
+/// Lately, in microseconds: how long the driver's wait before a tick was, and how long it was from one tick to the next. (Each a mean that follows
+/// slowly.)
+static HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn held(began: Instant, slept: u64) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let between = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(began).map_or(0, |last| began.saturating_duration_since(last).as_micros() as u64);
+    for (mean, now) in HELD.iter().zip([slept, between]) {
+        let before = mean.load(Relaxed);
+        mean.store(if before == 0 { now } else { (before * 15 + now) / 16 }, Relaxed);
+    }
+}
+
+/// The card's clock says how much of a frame's time its graphics queue worked. Seen on an RTX 4060 with generated pictures (12-25): the driver's wait
+/// before a tick stays at 32 ms of a frame's 45 for as long as the game runs, while the card works less than half of that time, and only a new start
+/// of the game ends it. So when frames are that long, most of that is the driver's wait and the card is not busy, the low latency mode is set anew:
+/// off and on again, which makes the driver measure afresh. No more often than every twenty seconds. `POLKA_REFLEX_ANEW=0`: never.
+pub(super) fn card_worked(worked_ms: f64, all_ms: f64) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static OFF_BY_PLAYER: OnceLock<bool> = OnceLock::new();
+    const LONG: u64 = 40_000;
+    let [slept, between] = [HELD[0].load(Relaxed), HELD[1].load(Relaxed)];
+    if !ACTIVE.load(Relaxed) || between < LONG || slept * 10 < between * 6 || worked_ms >= all_ms * 0.55 {
+        return;
+    }
+    if *OFF_BY_PLAYER.get_or_init(|| std::env::var("POLKA_REFLEX_ANEW").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(20)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let Some(api) = api() else { return };
+    let boost = GIVEN.load(Relaxed) == BOOST;
+    let answer = api.mode(false, false).and_then(|()| api.mode(true, boost));
+    tracing::warn!(
+        "Reflex: the driver holds each frame back {:.1} ms of {:.1} while the card works {worked_ms:.1} ms of {all_ms:.1}: the low latency mode is set anew ({})",
+        slept as f64 / 1000.0,
+        between as f64 / 1000.0,
+        answer.map_or_else(|why| format!("refused: {why}"), |()| "done".to_owned())
+    );
+    for mean in &HELD {
+        mean.store(0, Relaxed);
+    }
+}
+
 fn tick_begins() {
     let Some(api) = api() else { return };
     let frame = number();
@@ -378,6 +425,7 @@ fn tick_begins() {
         COUNTS[1].fetch_add(slept, Relaxed);
         COUNTS[2].fetch_max(slept, Relaxed);
         COUNTS[5].fetch_add((!done).into(), Relaxed);
+        held(began, slept);
     }
     TICK.store(frame, Relaxed);
     SIMULATED.store(frame, Relaxed);

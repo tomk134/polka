@@ -657,7 +657,15 @@ fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
 
 /// See [`RESERVE`].
 fn reserve(budget: u64) -> u64 {
-    (budget / 10).clamp(RESERVE[0], RESERVE[1])
+    (budget / 10).clamp(RESERVE[0], RESERVE[1]) + generated(budget)
+}
+
+/// More of it on a card of 8 GB that generates pictures: what frame generation keeps of earlier frames is not to be pressed out by textures, as it was
+/// in a player's log (an RTX 4060, 6.8 of 6.85 GB used, frames of 50 to 60 ms). After Nerr's `RESERVE_FG` (GPL-3.0-or-later).
+fn generated(budget: u64) -> u64 {
+    const SMALL: u64 = 9 << 30;
+    const MORE: u64 = 512 << 20;
+    if budget < SMALL && super::generate::wanted().is_ok_and(|made| made > 0) { MORE } else { 0 }
 }
 
 /// A view asks for finer levels than the texture has.

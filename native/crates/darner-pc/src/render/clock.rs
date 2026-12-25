@@ -339,6 +339,7 @@ impl Clock {
         let ms = |ticks: u64| ticks as f64 / self.rate / s.frames.max(1) as f64;
         let of = |kind: u64| ms(s.kinds.iter().filter(|((_, k), _)| *k == kind).map(|(_, (ticks, _))| *ticks).sum());
         let [[graphics, all], [compute, _]] = s.worked;
+        super::reflex::card_worked(ms(graphics), ms(all));
         let frames = s.frames.max(1) as f64;
         let mut every = Drawn::default();
         s.drawn.values().for_each(|d| every.join(Drawn { pixels: d.pixels.clone(), ..*d }));

@@ -109,7 +109,7 @@ pub(crate) unsafe fn install(base: usize) {
 const REACH: usize = 0xDC;
 const REACH_TITLE: f32 = 50.0;
 /// Without `POLKA_RAY_REACH`, in metres.
-const REACH_USUAL: &str = "150";
+const REACH_USUAL: &str = "50";
 const REACH_MOST: f32 = 500.0;
 
 /// `POLKA_RAY_REACH=<metres>` (150 without it; 50 is the title's and leaves the table alone): the rows' three distances.
