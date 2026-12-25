@@ -485,7 +485,7 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
         // (The interface is as wide as such a picture.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
-        Target::HudScale => (width, height) == (3840, 2160),
+        Target::HudScale => engine::budget::interface_in_picture(width, height),
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -693,8 +693,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     first.then(|| ours.join(", "))
 }
 
-/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
-/// itself: the memory for both is measured for that ([`engine::budget`]).
+/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160, also where the picture is as
+/// large itself ([`engine::budget::interface_in_picture`]): the memory for both is measured for that ([`engine::budget`]).
 ///
 /// # Safety
 /// As for [`applying`].
@@ -704,7 +704,7 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
+        if engine::budget::interface_in_picture(output.0, output.1) {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
             block.put(OWN, Kind::Bool, 1.0);
@@ -1240,6 +1240,6 @@ mod tests {
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
-        assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+        assert!(!in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
     }
 }

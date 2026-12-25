@@ -1,13 +1,16 @@
 //! Where NVIDIA's files for DLSS are looked for, which the player has: this program brings none.
 //!
 //! In this order: the folder `DARNER_DLSS_PATH` names; `dlss` beside the program; beside the program; and the folder `darner get-dlss` fills, once every
-//! file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later). NGX gets the folders in the order they are to count.
+//! file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later); and Streamline's folder (`DARNER_STREAMLINE_DIR`, else `streamline` beside the
+//! program) where it has the model for frame generation. NGX gets the folders in the order they are to count.
 //!
 //! The library for neural rendering goes about in two kinds with one name: NVIDIA's own, and the one of Darner's releases, which nobody signed and
 //! which NGX refuses. So a folder with one that is not signed goes behind the others where one of those has a signed one.
 use std::path::{Path, PathBuf};
 
 pub(super) const NEURAL: &str = "nvngx_dlssnr.dll";
+/// The model for DLSS frame generation.
+const GENERATES: &str = "nvngx_dlssg.dll";
 /// What `darner get-dlss` fetches: only with all of them did it come to its end.
 const FETCHED: [&str; 8] =
     ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"];
@@ -17,7 +20,14 @@ pub(super) fn folders() -> Vec<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
     let home = of("DARNER_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("darner")));
-    in_order(there(of("DARNER_DLSS_PATH"), program, home), signed)
+    let mut all = there(of("DARNER_DLSS_PATH"), program.clone(), home);
+    // Streamline's folder has the model for frame generation, and the launcher puts it nowhere else. Without it the driver takes one of its own
+    // or none at all, and players had no frame generation.
+    let streamline = of("DARNER_STREAMLINE_DIR").or_else(|| program.map(|p| p.join("streamline")));
+    if let Some(folder) = streamline.filter(|f| f.join(GENERATES).is_file() && !all.contains(f)) {
+        all.push(folder);
+    }
+    in_order(all, signed)
 }
 
 fn there(named: Option<PathBuf>, program: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {

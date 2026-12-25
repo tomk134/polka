@@ -12,12 +12,18 @@ const SQUARE_BYTES: u64 = 64 << 10;
 /// What is left must be less than this.
 const STEP: u64 = 2 << 20;
 
-fn bytes(width: u32, height: u32) -> Option<u32> {
+/// The engine draws its interface into the picture, as the console does at 3840x2160. Not unless `POLKA_INTERFACE_IN_PICTURE=1` says so: what makes
+/// pictures between the frames, and what turns them, bends an interface that is a part of them (the icons on the screen while the camera turns).
+pub(crate) fn interface_in_picture(width: u32, height: u32) -> bool {
+    (width, height) == INTERFACE && std::env::var("POLKA_INTERFACE_IN_PICTURE").is_ok_and(|v| v.trim() == "1")
+}
+
+fn bytes(width: u32, height: u32, in_picture: bool) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(INTERFACE) };
+    let interface = if in_picture { 0 } else { picture(INTERFACE) };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
@@ -27,7 +33,7 @@ fn bytes(width: u32, height: u32) -> Option<u32> {
 /// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
 pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
-    let bytes = bytes(width, height).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes(width, height, interface_in_picture(width, height)).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     for (rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
@@ -43,7 +49,9 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::bytes;
+    fn bytes(width: u32, height: u32) -> Option<u32> {
+        super::bytes(width, height, (width, height) == super::INTERFACE)
+    }
 
     #[test]
     fn the_block_fits_each_output() {
@@ -53,5 +61,7 @@ mod tests {
         // Outputs of another shape: as large as in Darner, where they run.
         assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| bytes(w, h)), [Some(106 << 20), Some(124 << 20)]);
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
+        // The interface beside a picture of its own size: four of them.
+        assert_eq!(super::bytes(3840, 2160, false), Some(0x0800_0000));
     }
 }

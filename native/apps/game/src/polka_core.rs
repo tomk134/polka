@@ -139,7 +139,10 @@ fn game(places: &Places, program: &Path, folder: &Path) -> Result<Command, Strin
     for (name, value) in std::env::vars_os() {
         let known = name.to_string_lossy().to_ascii_uppercase();
         if known.starts_with("DARNER_") || known.starts_with("POLKA_") {
+            // (The launcher says what the player chose there by these names: the size of the picture and every other choice made before the start.
+            // They go on to the game, behind ours.)
             start.env_remove(&name);
+            given.push((known, value));
         } else if let Some(rest) = known.strip_prefix("LARP_") {
             given.push((format!("DARNER_{rest}"), value));
         }

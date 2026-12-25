@@ -1018,7 +1018,7 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" fill-rule="evenodd" d="M676 621H794Q876 621 876 703Q876 785 794 785H744V861H676ZM744 679V727H788Q814 727 814 703Q814 679 788 679Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const brandMark = `<img class="brand-mark" src="/brand/polka.png" width="30" height="30" alt="" aria-hidden="true" data-tauri-drag-region>`
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">

@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Latest release: [Polka v1.1.2](https://github.com/tomk134/polka/releases/tag/v1.1.2-native).
+Latest release: [Polka v1.1.3](https://github.com/tomk134/polka/releases/tag/v1.1.3-native).
 
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
