@@ -663,6 +663,59 @@ mod tests {
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
+    /// A list with more kinds of work than marks: the report says what came behind the last one, how much, and how long that took. The next list of the
+    /// same number begins anew.
+    #[test]
+    fn a_list_that_runs_out_of_marks_is_told_of() {
+        let Some(gpu) = Gpu::get() else { return };
+        let clock = Clock::new(&gpu.device, false).expect("a clock");
+        let bytes = 32 << 20;
+        let made = || super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
+        let (from, to) = (made(), made());
+        let list_of = |kinds: &[u64]| {
+            let mut marks = Vec::new();
+            gpu.run(|list| {
+                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() };
+                for &kind in kinds {
+                    clock.mark(&mut open, kind, || format!("work {kind}"));
+                }
+                // SAFETY: buffers of this size; nobody else uses them. (Behind the last mark, so its time is that kind's.)
+                unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
+                clock.close(&mut open);
+                marks = open.marks;
+            });
+            marks
+        };
+        let most = MARKS as u64 - 1;
+        // Each kind twice in a row, and 40 kinds too many. The last one that got a mark comes again behind those: that is work without one too.
+        let mut kinds: Vec<u64> = (1000..1000 + most + 40).flat_map(|kind| [kind, kind]).collect();
+        kinds.push(1000 + most - 1);
+        let marks = list_of(&kinds);
+        assert_eq!((marks.len() as u64, marks.last()), (most, Some(&(1000 + most - 1))));
+        clock.landed(0, 5, &marks);
+        clock.frame();
+        {
+            let s = lock(&clock.sums);
+            let b = &s.beyond[&(0, 1000 + most - 1)];
+            assert_eq!((s.equal, s.beyond.len(), b.lists, b.works), (most, 1, 1, 81));
+            assert_eq!(b.ticks, s.kinds[&(0, 1000 + most - 1)].0);
+            assert!(b.ticks > 0);
+        }
+        let line = clock.line();
+        assert!(line.contains(&format!("{most} times work was of the kind before it")), "{line}");
+        assert!(line.contains(&format!("1 on the graphics queue, 81 works a frame without a mark behind work {}", 1000 + most - 1)), "{line}");
+
+        // One that is full to the last mark has lost nothing. What a list left that never ran does not count for the next.
+        list_of(&kinds);
+        let marks = list_of(&(1000..1000 + most).collect::<Vec<_>>());
+        clock.landed(0, 5, &marks);
+        clock.frame();
+        let line = clock.line();
+        assert!(line.contains(" 0 times work was of the kind before it; lists that ran out of marks: none"), "{line}");
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
     /// begins anew.
     #[test]
