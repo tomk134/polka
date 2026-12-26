@@ -205,6 +205,8 @@ pub(super) enum Item {
     /// One of the trainer's options (`super::trainer`, an index into
     /// `crate::panels::f1::base::trainer::ACTIONS`): a switch, or an action Enter runs.
     Trainer(usize),
+    /// The NVIDIA tab's "Advanced settings": Enter unfolds DLSS 5's rows under it, or folds them away.
+    NvidiaMore,
     /// One of the Trainer tab's sections (`crate::panels::f1::base::trainer::Section::ALL`' index, or Bound
     /// hotkeys), a card: Enter opens its page, back returns to the cards.
     TrainerFold(usize),
@@ -261,7 +263,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "rr_raw", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "rr_raw", "full_reflections", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -1211,6 +1213,7 @@ fn tabs(s: &State) -> Vec<Tab> {
             if page.sections.is_empty(){page.sections.push(Section{title:"look.section.presets",items:vec![Item::Text,Item::See]});}
         }
     }
+    regroup(s, &mut tabs);
     // QUICK's second part: the rows changed this session that are not cards already.
     if let Some(quick) = tabs.iter_mut().find(|t| t.name == QUICK) {
         if let Some(first) = quick.sections.first_mut() {
@@ -1249,6 +1252,84 @@ fn tabs(s: &State) -> Vec<Tab> {
         tabs.push(Tab { name: SEARCH, sections: vec![Section { title: RESULTS, items: found }] });
     }
     tabs
+}
+
+/// The NVIDIA tab's "Advanced settings" are unfolded.
+static NVIDIA_MORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const NVIDIA: &str = "NVIDIA";
+const DISPLAY: &str = "Display";
+/// What the Display tab has: the screen, the picture's size and the frame rate.
+const DISPLAY_ROWS: &[&str] = &[
+    "resolution", "aspect_ratio", "supersampling", "stretch", "scaling_mode", "display_mode", "frame_rate", "sync_interval", "tearing", "pace",
+    "hdr", "hdr_paper_white", "hdr_max_nits", "pause_bars", "cutscene_bars", "adapter",
+];
+/// What the NVIDIA tab has, by section.
+const NVIDIA_ROWS: &[(&str, &[&str])] = &[
+    ("DLSS", &["upscaler", "upscaler_mode", "dlss_preset", "upscaler_sharpening", "sharpener"]),
+    ("Ray Reconstruction", &["ray_reconstruction", "rr_preset", "rr_raw", "full_reflections"]),
+    ("Frame generation", &["frame_generation", "frame_generator", "fg_backend", "mfg_unlocker", "force_mfg_rtx40"]),
+    ("Latency", &["reflex", "frame_warp", "frame_warp_reach", "nvapi_cvv"]),
+];
+
+/// The pages as players asked for them: no Quick Settings; the screen's rows on a Display page of their own; everything of NVIDIA's on one
+/// page, with DLSS 5's rows folded under its "Advanced settings".
+fn regroup(s: &State, tabs: &mut Vec<Tab>) {
+    tabs.retain(|t| t.name != QUICK);
+    let key = |i: &Item| match *i {
+        Item::Opt(o) => Some(s.opts[o].def.key),
+        Item::Start(n) => Some(super::extra::STARTS[n].key),
+        _ => None,
+    };
+    // Every row of `keys` that some page has, in the order of `keys`, taken out of its page.
+    let mut take = |tabs: &mut Vec<Tab>, keys: &[&str]| -> Vec<Item> {
+        let mut found: Vec<Item> = Vec::new();
+        for &k in keys {
+            for section in tabs.iter_mut().flat_map(|t| t.sections.iter_mut()) {
+                section.items.retain(|i| {
+                    let is = key(i) == Some(k);
+                    if is && !found.contains(i) {
+                        found.push(*i);
+                    }
+                    !is
+                });
+            }
+        }
+        found
+    };
+    let mut screen = take(tabs, DISPLAY_ROWS);
+    let console = tabs.iter().flat_map(|t| &t.sections).any(|sec| sec.items.contains(&Item::Console));
+    if console {
+        for section in tabs.iter_mut().flat_map(|t| t.sections.iter_mut()) {
+            section.items.retain(|i| *i != Item::Console);
+        }
+        screen.insert(1.min(screen.len()), Item::Console);
+    }
+    let mut nvidia: Vec<Section> = Vec::new();
+    for &(title, keys) in NVIDIA_ROWS {
+        let items = take(tabs, keys);
+        if !items.is_empty() {
+            nvidia.push(Section { title, items });
+        }
+    }
+    // DLSS 5's page, under the fold.
+    let neural = tabs.iter().position(|t| t.name == "DLSS 5").map(|at| tabs.remove(at));
+    if let Some(neural) = neural {
+        nvidia.push(Section { title: "Advanced settings", items: vec![Item::NvidiaMore] });
+        if NVIDIA_MORE.load(std::sync::atomic::Ordering::Relaxed) || s.menu.look.search.is_some() {
+            nvidia.extend(neural.sections);
+        }
+    }
+    for t in tabs.iter_mut() {
+        t.sections.retain(|sec| !sec.items.is_empty());
+    }
+    tabs.retain(|t| !t.sections.is_empty());
+    if !nvidia.is_empty() {
+        let after = tabs.iter().position(|t| t.name == "look.tab.picture").map_or(0, |i| i + 1);
+        tabs.insert(after, Tab { name: NVIDIA, sections: nvidia });
+    }
+    if !screen.is_empty() {
+        tabs.insert(0, Tab { name: DISPLAY, sections: vec![Section { title: "look.section.output", items: screen }] });
+    }
 }
 
 /// Whether the search's `words` (small letters) are all in `name`, in the language shown or
@@ -1308,6 +1389,7 @@ fn label_of(s: &State, item: Item) -> String {
         Item::Online(r) => online::label(&s.path, r),
         Item::Trainer(i) => super::trainer::label(i),
         Item::TrainerFold(k) => super::trainer::fold_label(k),
+        Item::NvidiaMore => "Advanced settings (DLSS 5)".to_owned(),
         Item::TrainerVehicle(c) => super::trainer::class_label(c),
         Item::TrainerTempt => t("trainer.tempt.label").to_owned(),
         Item::Heap => t("look.heap.label").to_owned(),
@@ -1833,7 +1915,13 @@ fn rows(tab: &Tab) -> Vec<Item> {
 }
 
 fn t(key: &str) -> &str {
-    if matches!(key, "DLSS 5" | "Neural rendering" | "How much each thing takes") { return key; }
+    if matches!(
+        key,
+        "DLSS 5" | "Neural rendering" | "How much each thing takes" | "NVIDIA" | "Display" | "Advanced settings" | "DLSS" | "Ray Reconstruction"
+            | "Frame generation" | "Latency"
+    ) {
+        return key;
+    }
     crate::panels::f1::base::core::i18n::text(key)
 }
 
@@ -1945,6 +2033,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::SaveNow
         | Item::Bind(_)
         | Item::TrainerFold(_)
+        | Item::NvidiaMore
         | Item::TrainerTempt
         | Item::ResetControls => {}
     }
@@ -2207,7 +2296,7 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             }
             // A trainer section's card, Don't tempt me, a trainer action and a vehicle or a
             // weather (but their back arrow): as Enter.
-            if matches!(list.get(item), Some(Item::TrainerFold(_) | Item::TrainerTempt))
+            if matches!(list.get(item), Some(Item::TrainerFold(_) | Item::TrainerTempt | Item::NvidiaMore))
                 || (!back && matches!(list.get(item), Some(Item::TrainerVehicle(_))))
                 || matches!(list.get(item), Some(&Item::Trainer(i))
                     if !super::trainer::is_toggle(i) && !(back && crate::panels::f1::base::trainer::is_list(i)))
@@ -2570,6 +2659,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 } else if act & RESET == 0 && crate::panels::f1::base::trainer::is_list(i) {
                     // Left and right step through the picks the row lists.
                     s.menu.note = Some(super::trainer::step(&s.path, i, back));
+                }
+            }
+            Some(&Item::NvidiaMore) => {
+                if act & CONFIRM != 0 {
+                    NVIDIA_MORE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             Some(&Item::TrainerFold(k)) => {
@@ -3116,6 +3210,10 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::NvidiaMore => {
+                    let value = if NVIDIA_MORE.load(std::sync::atomic::Ordering::Relaxed) { "Hide" } else { "Show" }.to_owned();
+                    Line::Row { label: "Advanced settings (DLSS 5)".to_owned(), values: vec![value.clone()], value, control: Control::Choice, dim: false, pending: false }
+                }
                 Item::TrainerFold(k) => {
                     let value = super::trainer::fold_value(k);
                     Line::Row {
@@ -3378,6 +3476,12 @@ fn view(s: &State) -> View {
             });
             (super::trainer::label(i), super::trainer::about(i), options, notes)
         }
+        Some(&Item::NvidiaMore) => (
+            "Advanced settings (DLSS 5)".to_owned(),
+            "Shows or hides DLSS 5 (neural rendering) and how much of it each kind of thing takes. Enter opens and closes it.".to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(&Item::TrainerFold(k)) => (
             super::trainer::fold_label(k),
             t("trainer.fold.about").to_owned(),

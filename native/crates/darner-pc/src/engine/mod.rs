@@ -19,7 +19,7 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod shadow_raster;
 mod shadow_reach;
-mod rt_light;
+pub(crate) mod rt_light;
 mod tree_detail;
 mod tree_distance;
 mod truekeys;

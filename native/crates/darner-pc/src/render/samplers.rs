@@ -46,12 +46,21 @@ impl Samplers {
     }
 }
 
-/// `DARNER_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `DARNER_ANISO_ALL=1`: the others, too.
+/// The player's choice ([`darner_game::settings::Ours::Anisotropic16`]): 16 texels, or as the engine wants it.
+static SIXTEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Counts for the samplers the engine makes from then on, which it does as it starts.
+pub(crate) fn set_sixteen(on: bool) {
+    SIXTEEN.store(on, Relaxed);
+}
+
+/// `DARNER_ANISO`: 16 texels unless it or the player's choice says otherwise (0: as the engine wants it, which is one). `DARNER_ANISO_ALL=1`: the
+/// others, too.
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("DARNER_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
+        let texels = var("DARNER_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if SIXTEEN.load(Relaxed) { 16 } else { 0 }, |n| n.min(16));
         (texels, var("DARNER_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
     })
 }

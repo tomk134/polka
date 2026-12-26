@@ -18,8 +18,9 @@ const LAYERS: usize = 0x84D_DBE0;
 /// The part of the metres that the first layer's end moves by.
 const FIRST: f32 = 0.4;
 
-/// Without the variable, in metres.
-const USUAL: &str = "20";
+/// Without the variable, in metres: none. (20 had the nearest layer end at 14.4 m, not 6.4: the same pixels over more than twice the
+/// distance, and the shadows next to the camera, of leaves on a car, crawled and flickered.)
+const USUAL: &str = "0";
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -67,7 +68,10 @@ pub(super) fn install(base: usize) {
     let text = std::env::var("POLKA_SHADOW_REACH").unwrap_or_else(|_| USUAL.into());
     let reach = match text.trim().parse::<f32>() {
         Ok(v) if v.is_finite() && v > 0.0 => v.min(60.0),
-        Ok(_) => return,
+        Ok(_) => {
+            tracing::info!("shadow reach: the sun's shadow layers end where the title has them end (POLKA_SHADOW_REACH=<metres> moves them out)");
+            return;
+        }
         Err(error) => {
             tracing::warn!("shadow reach: POLKA_SHADOW_REACH={text:?} is not a number ({error}); nothing changes");
             return;

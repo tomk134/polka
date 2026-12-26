@@ -404,6 +404,8 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::PadPhone => darner_input::set_pad_speaker(PadSpeaker::Phone, value),
         Ours::PadScanner => darner_input::set_pad_speaker(PadSpeaker::Scanner, value),
         Ours::PadMute => darner_input::set_pad_speaker(PadSpeaker::MuteButton, value),
+        Ours::Anisotropic16 => crate::render::samplers::set_sixteen(value != Some(0.0)),
+        Ours::FullReflections => crate::engine::full_rays::ask(value == Some(1.0)),
         // (The volume is one of the engine's: `volume`.)
         Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::HeadphonesVolume | Ours::SpeakersVolume => {}
     }
@@ -670,7 +672,13 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             if first && matches!(o.def.when, When::Start(_)) {
                 o.start = Some(o.value());
             }
-            let now = o.given(moved).or_else(|| at_distance(o.def.key, own, scale?));
+            let mut now = o.given(moved).or_else(|| at_distance(o.def.key, own, scale?));
+            // Raw reflections have nothing that fills in for rays that are not traced, and below its finest level the engine traces a part
+            // of them only (a quarter at glass on the middle one): what glass mirrors came in squares that changed with every frame. As
+            // Beer RR and larp-more-better hold it (GPL-3.0-or-later). `POLKA_RAW_FINEST=0` leaves the level.
+            if o.def.key == "reflection_quality" && crate::render::rr::is_raw() && std::env::var("POLKA_RAW_FINEST").map_or(true, |v| v.trim() != "0") {
+                now = Some(3.0);
+            }
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -1075,12 +1083,12 @@ mod tests {
             assert_eq!(applying(&mut s, b), None);
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
-            // As large as the interface's picture: it needs none.
+            // As large as the interface's picture: it has its own all the same (`engine::budget::interface_in_picture`).
             let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
-            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            assert_eq!(b.get(0x638, Kind::Bool), 1.0);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
         let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));

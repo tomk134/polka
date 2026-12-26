@@ -16,11 +16,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBo
 use crate::system::{self, Game};
 use crate::{achievements, advice, engine, impulse, mods, online, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer, update_check};
 
+/// The release this build is of, for the log: a log says nothing else of which one a player has.
+pub(crate) const POLKA: &str = "1.1.8-rc1";
+
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
 pub fn begin() -> usize {
     darner_core::logging::init();
-    tracing::info!("the game's PC version, build {}", option_env!("DARNER_BUILD_ID").unwrap_or("dev"));
+    tracing::info!("the game's PC version, build {}; Polka {POLKA}", option_env!("DARNER_BUILD_ID").unwrap_or("dev"));
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => return entry,
         // (It was started to do something for the game, and that is done.)
@@ -35,6 +38,46 @@ pub fn begin() -> usize {
         tell(&why);
     }
     system::gone(1)
+}
+
+/// Developer overrides: `overrides.ini` beside `settings.ini`, a line each of `POLKA_NAME = "value"` (a `[overrides]` line, empty lines and
+/// lines that begin with `#` or `;` are passed over). Each is set as the environment variable of that name, as if the game had been started with
+/// it, unless it is set already; the log says every one. Only names that begin with `POLKA_` or `DARNER_` are taken.
+fn overrides(file: &std::path::Path) {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!("overrides: {} is not read: {e}", file.display());
+            return;
+        }
+    };
+    let mut set = 0;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';', '[']) {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            tracing::warn!("overrides: line {} has no `=`: {line}", n + 1);
+            continue;
+        };
+        let (name, value) = (name.trim().to_ascii_uppercase(), value.trim().trim_matches('"'));
+        let ours = (name.starts_with("POLKA_") || name.starts_with("DARNER_")) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ours {
+            tracing::warn!("overrides: line {}: {name} is not a name that begins with POLKA_ or DARNER_, and is left out", n + 1);
+            continue;
+        }
+        if let Some(there) = variable(&name) {
+            tracing::info!("overrides: {name} stays {there}, as the game was started with it (the file says {value})");
+            continue;
+        }
+        // SAFETY: nothing else of this process reads or writes the environment yet: its other threads are not started.
+        unsafe { std::env::set_var(&name, value) };
+        tracing::info!("overrides: {name} = {value}");
+        set += 1;
+    }
+    tracing::info!("overrides: {set} set from {}", file.display());
 }
 
 /// Says it in a window if nobody can read the log.
@@ -157,6 +200,7 @@ fn set_up() -> Result<Option<usize>, String> {
         tracing::info!("this version: {}", own.name);
     }
     let mut at = Folders::find()?;
+    overrides(&at.data.join("overrides.ini"));
     tracing::info!("the game's files: {}; the player's: {}; what can be made again: {}", at.game.display(), at.data.display(), at.cache.cache_dir.display());
     let places = render::Places {
         programs: variable("DARNER_PC_RENDER_PACK").map_or_else(|| at.program.join("render.pack"), PathBuf::from),

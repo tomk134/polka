@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Latest release: [Polka v1.1.7](https://github.com/tomk134/polka/releases/tag/v1.1.7-native).
+Release candidate: [Polka v1.1.8-rc1](https://github.com/tomk134/polka/releases/tag/v1.1.8-rc1-native) (not everything in it has been run yet). Latest full release: [Polka v1.1.7](https://github.com/tomk134/polka/releases/tag/v1.1.7-native).
 
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
@@ -70,6 +70,27 @@ npx tauri build --no-bundle
 
 The first makes `darner_native.dll`, `darner-native.exe`, `polka-core.exe` and `make-pack.exe` in `native/target/release`; the second
 makes the launcher (`polka-launcher.exe`, which the release calls `Polka.exe`).
+
+## Developer overrides
+
+Put a file named `overrides.ini` beside your `settings.ini`, a line for each switch:
+
+```
+[overrides]
+POLKA_LIGHT = "off"
+POLKA_RAYS_ON_SCREEN = "1"
+POLKA_OWN_RAYS = "0"
+```
+
+Each line counts as if the game had been started with that variable; the log lists them. Only names that begin with `POLKA_` or `DARNER_`
+are taken. `POLKA_LIGHT=off`: bounced light as the game has it. `POLKA_LIGHT=crisp`: the faster bounced light at any render size (below
+1080 rows it is the game's own by itself). `POLKA_SHADOW_REACH=20`: the sun's sharp shadows reach 20 m further, and are coarser near you.
+`POLKA_RAW_FROM_1080=1`: raw reflections only when the picture is drawn with 1080 rows or more (below that the game's own filters stay).
+`POLKA_RAW_FINEST=0`: the game's reflection quality stays as it is while raw reflections are on (they hold it at Ultra, which costs the card more).
+`POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
+`POLKA_RAYS_ON_SCREEN=1`: reflections look in the picture first (a little faster, worse mirrors). `POLKA_OWN_RAYS=0`: glass and water without
+the pass that gives each point its own ray. `POLKA_RR_TRIAL=1`: for finding faults: every six seconds one part of what is done for mirrored
+light is left out, and the log says which.
 
 ## Keys
 

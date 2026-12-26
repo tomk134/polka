@@ -36,6 +36,46 @@ struct Light {
 const CRISP: Light = Light { name: "crisp", screen_kept: 0.94, screen_weight: 5.0, kept: [0.94, 0.90, 0.90], times: 1, parts: 12, reach: 2.0 };
 const MAX: Light = Light { name: "max", screen_kept: 0.86, screen_weight: 3.5, kept: [0.90, 0.82, 0.85], times: 3, parts: 24, reach: 3.0 };
 
+/// The title's own blend: what the screen's probes and the world's cache keep of the frame before, and the screen's weight.
+const TITLE_KEPT: (f32, f32, [f32; 3]) = (0.995, 8.0, [0.995, 0.95, 0.95]);
+/// Below this many rows drawn the title's blend stays, unless `POLKA_LIGHT` names a preset: with so few rays a frame, light that keeps less of
+/// the frames before flickers in the shade (seen at 1280 x 720 under trees).
+const ROWS_FOR_FASTER: u32 = 1080;
+
+/// Where the title is, and the blend of the preset in use, once it is in place; whether the player named the preset.
+static PLACED: std::sync::Mutex<Option<(usize, f32, f32, [f32; 3], &'static str)>> = std::sync::Mutex::new(None);
+static NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The picture is drawn at this size from here on: how much bounced light keeps of the frames before goes by it.
+pub(crate) fn rendered(size: [u32; 2]) {
+    let placed = match PLACED.lock() {
+        Ok(placed) => *placed,
+        Err(e) => {
+            tracing::warn!("light: rendered: what is in place cannot be read ({e}); the blend stays");
+            return;
+        }
+    };
+    let Some((base, kept, weight, world, name)) = placed else { return };
+    let faster = size[1] >= ROWS_FOR_FASTER || NAMED.load(std::sync::atomic::Ordering::Relaxed);
+    let (kept, weight, world) = if faster { (kept, weight, world) } else { TITLE_KEPT };
+    // SAFETY: the title's data, compared at the start; plain numbers its frames read.
+    unsafe {
+        if near(read::<f32>(base, SCREEN_KEPT), kept) {
+            return;
+        }
+        write(base, SCREEN_KEPT, kept);
+        write(base, SCREEN_WEIGHT, weight);
+        for (rva, kept) in KEPT.into_iter().zip(world) {
+            write(base, rva, kept);
+        }
+    }
+    if faster {
+        tracing::info!("light: {name}: the picture is drawn at {size:?}: bounced light keeps {:.1} % of the frame before on the screen", kept * 100.0);
+    } else {
+        tracing::info!("light: the picture is drawn at {size:?}, under {ROWS_FOR_FASTER} rows: bounced light keeps what the title has it keep ({:.1} %), so that shade does not flicker; POLKA_LIGHT={name} keeps the faster one", kept * 100.0);
+    }
+}
+
 /// # Safety
 /// `base` is the title's image and `rva` lies in its data, which can be written.
 unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
@@ -72,6 +112,7 @@ pub(crate) unsafe fn install(base: usize) {
         tracing::info!("light: {mended} ranges of the highest ray tracing row had no width and have one now");
     }
     let text = std::env::var("POLKA_LIGHT").unwrap_or_default();
+    NAMED.store(!text.trim().is_empty(), std::sync::atomic::Ordering::Relaxed);
     let light = match text.trim().to_ascii_lowercase().as_str() {
         "" | "crisp" | "1" | "on" => CRISP,
         "max" => MAX,
@@ -106,6 +147,10 @@ pub(crate) unsafe fn install(base: usize) {
         write(base, TIMES, light.times);
         write(base, PARTS, light.parts);
         write(base, REACH, TITLE_REACH.map(|d| d * light.reach));
+    }
+    match PLACED.lock() {
+        Ok(mut placed) => *placed = Some((base, light.screen_kept, light.screen_weight, light.kept, light.name)),
+        Err(e) => tracing::warn!("light: install: what is in place cannot be kept ({e}); the blend does not go by the picture's size"),
     }
     tracing::info!(
         "light: {}: bounced light keeps {:.0} % of the frame before on the screen and {:.0}, {:.0}, {:.0} % in the world, {} parts renewed {} times a frame; the reflections' rays go {} times as far ({:?} m)",

@@ -9,8 +9,10 @@
 //! and the same then, which it would free twice ([`freeing`]); and a ray is not looked for in the picture first, where only what is on the screen
 //! can be found ([`PICK`]).
 //!
-//! It costs the card about four times the reflections' rays. `POLKA_FULL_RAYS=0` leaves them at half, `POLKA_RAYS_ON_SCREEN=1` has them looked for
-//! in the picture first.
+//! It costs the card about four times the reflections' rays. `POLKA_FULL_RAYS=0` leaves them at half. Every ray is traced, as Beer RR has it.
+//! `POLKA_RAYS_ON_SCREEN=1` looks for a ray in the picture first, as the title does (0.8 ms of 29 less on an RTX 5070 Ti at 1440p): that pass
+//! is another program, behind which mirrored light was not made as bright as the engine makes it (`rr::energy`), and a mirror showed only what
+//! the screen shows.
 //!
 //! (From VODKA's `beer.rs` and LarpSandwich's `engine/reflections.rs`: Fidelity, Foxhound's Beer RR and larp-rt-ultra; GPL-3.0-or-later.)
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -47,6 +49,76 @@ pub(crate) fn pick() -> (usize, [u8; 3], [u8; 3]) {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The player wants reflections at full size also where the engine's own filters stay.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Full-size tracing is in place for this run.
+pub(crate) fn installed() -> bool {
+    BASE.load(Relaxed) != 0
+}
+
+/// The player's choice ([`darner_game::settings::Ours::FullReflections`]); counts at the start.
+pub(crate) fn ask(on: bool) {
+    WANTED.store(on, Relaxed);
+}
+
+/// The engine's function that begins a frame of its reflections.
+const FRAME: (usize, [u8; 6]) = (0x0022_AEE0, [0x56, 0x53, 0x48, 0x83, 0xEC, 0x28]);
+/// The row that is in use.
+const QUALITY: usize = 0x06B4_DEF4;
+
+/// With the rows at full size nothing is to be made larger: the engine's byte says so before each of its frames. (It writes the byte itself when a
+/// level is chosen, by the level alone.) From LarpSandwich's and Clyxly's `engine/reflections.rs` (GPL-3.0-or-later).
+unsafe extern "C" fn frame(_: *mut Regs) {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the engine's own numbers, on the thread that begins its frame; the row is looked at before it is read.
+    unsafe {
+        let row = ((base + QUALITY) as *const i32).read_volatile();
+        let enlarge = u8::from(!(0..=CONSOLES as i32).contains(&row) || ((base + ROWS + row as usize * ROW + HALVED) as *const i32).read_volatile() != 0);
+        if ((base + ENLARGE) as *const u8).read_volatile() != enlarge {
+            ((base + ENLARGE) as *mut u8).write_volatile(enlarge);
+            static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let times = TIMES.fetch_add(1, Relaxed) + 1;
+            if times == 1 || times % 1000 == 0 {
+                tracing::info!("reflections: the engine had its switch for making them larger at {}, which is not what row {row} of its table traces; put back ({times} times)", 1 - enlarge);
+            }
+        }
+    }
+}
+
+/// Full size while the engine's own filters stay: for the player who asks for it ([`ask`]) where raw reflections are not in use.
+///
+/// # Safety
+/// As [`install`]; nothing of [`install`] was put in place.
+pub(crate) unsafe fn install_filtered(base: usize) {
+    if !WANTED.load(Relaxed) {
+        return;
+    }
+    let row = |n: usize| base + ROWS + n * ROW + HALVED;
+    // SAFETY: by contract: the engine's code and data, which nobody changes now; all of it is compared before anything is changed.
+    let done = unsafe {
+        (|| -> Result<(), String> {
+            let there = |n: usize| (row(n) as *const [u8; 12]).read_unaligned();
+            if let Some(n) = (0..CONSOLES).find(|&n| there(n) != HALF) {
+                return Err(format!("row {n} of its table is {:02x?}", there(n)));
+            }
+            hook_entry(base + FREE.0, &FREE.1, freeing).map_err(|e| format!("what frees them: {e:#}"))?;
+            hook_entry(base + FRAME.0, &FRAME.1, frame).map_err(|e| format!("its reflections' frame: {e:#}"))?;
+            BASE.store(base, Release);
+            for n in 0..CONSOLES {
+                darner_loader::patch(row(n), &HALF, &FULL).map_err(|e| format!("row {n} of its table: {e}"))?;
+            }
+            Ok(())
+        })()
+    };
+    match done {
+        Ok(()) => tracing::info!("full-detail reflections: traced for every pixel that is drawn, smoothed by the engine's own filters"),
+        Err(why) => tracing::warn!("full-detail reflections: the engine traces them at half of each side: {why}"),
+    }
+}
 
 unsafe extern "C" fn freeing(_: *mut Regs) {
     let base = BASE.load(Relaxed);
@@ -98,8 +170,9 @@ pub(crate) unsafe fn install(base: usize) {
         return;
     }
     // SAFETY: by contract; all of it is compared before anything is changed.
-    match unsafe { place(base, !says("POLKA_RAYS_ON_SCREEN", false)) } {
-        Ok(()) => tracing::info!("raw reflections: traced for every pixel that is drawn"),
+    let all = !says("POLKA_RAYS_ON_SCREEN", false);
+    match unsafe { place(base, all) } {
+        Ok(()) => tracing::info!("raw reflections: traced for every pixel that is drawn; {}", if all { "every ray is traced" } else { "a ray is looked for in the picture first (POLKA_RAYS_ON_SCREEN=1)" }),
         Err(why) => tracing::warn!("raw reflections: the engine traces them at half of each side: {why}"),
     }
 }
@@ -161,6 +234,11 @@ unsafe fn place(base: usize, all: bool) -> Result<(), String> {
         }
         // (First what can fail. Without it a change of the picture's size would free lists twice.)
         hook_entry(base + FREE.0, &FREE.1, freeing).map_err(|e| format!("what frees them: {e:#}"))?;
+        // (The engine sets its switch for making them larger again while it runs, by the time of day's update for one: before each of its
+        // frames the switch is what the row in use traces. Without it a picture of full size is made larger once more and comes in squares.)
+        if let Err(e) = hook_entry(base + FRAME.0, &FRAME.1, frame) {
+            tracing::warn!("raw reflections: the engine's switch for making them larger is set once, not before each frame: {e:#}");
+        }
         BASE.store(base, Release);
         for n in 0..CONSOLES {
             if let Err(e) = darner_loader::patch(row(n), &HALF, &FULL) {

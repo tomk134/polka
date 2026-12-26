@@ -201,6 +201,9 @@ fn drawn(output: i32, part: f32) -> i32 {
     steps.min(output / GRID).max(1) * GRID
 }
 
+/// Raw reflections are for a picture drawn with at least this many rows.
+const RAW_ROWS: i32 = 1080;
+
 extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width: i32, of_height: i32) -> i32 {
     // SAFETY: the function whose place this took, called as it was.
     let engine: extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 = unsafe { std::mem::transmute(SIZE.load(Acquire)) };
@@ -255,8 +258,19 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
     tracing::info!("upscaler: {}", asked());
     // (VODKA leaves the filters on: without them it saw red blotches in car windows, and slower scenes full of reflections. So the player can.)
     if asked().who == Who::Dlss && super::rr::on() {
+        // How many rows are drawn, by the settings of this start. A ray for each point without the engine's filters is too little for the
+        // model below 1080 of them: what a car's paint mirrors came in blotches that changed from frame to frame (seen at 1280 x 720).
+        let rows = crate::settings::output().map(|(_, rows)| drawn(rows as i32, f32::from_bits(asked().part)));
+        let few = rows.is_some_and(|rows| rows < RAW_ROWS) && std::env::var("POLKA_RAW_FROM_1080").is_ok_and(|v| v.trim() == "1");
         if crate::settings::wanted(darner_game::settings::Target::RrRaw) == Some(0.0) {
             tracing::info!("Ray Reconstruction: the engine's filters for mirrored light stay (rr_raw = off)");
+        } else if few {
+            tracing::info!(
+                "Ray Reconstruction: the engine's filters for mirrored light stay: the picture is drawn with {} rows, under {RAW_ROWS} (POLKA_RAW_FROM_1080=1; F12 switches them while the game runs)",
+                rows.unwrap_or(0)
+            );
+            // SAFETY: by contract. (Nothing is changed: where the program is, for the key.)
+            unsafe { super::rr::filters_kept(base) };
         } else {
             // SAFETY: by contract.
             unsafe {
@@ -265,6 +279,10 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
                 crate::engine::full_rays::reach(base);
             }
         }
+    }
+    if !super::rr::is_raw() {
+        // SAFETY: by contract; raw reflections, which bring their own, are not in place.
+        unsafe { crate::engine::full_rays::install_filtered(base) };
     }
     // (Without this a choice counts at the next start.)
     // SAFETY: by contract; the bytes are compared.

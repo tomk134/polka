@@ -145,6 +145,28 @@ impl Programs {
                     continue;
                 }
             };
+            // Programs a draw was seen to wait 50 to 380 ms for while driving fast through the city, though they were prepared on disk (a
+            // player's log, 12-26): by mesh and pixel program. Each with its own description, so nothing is drawn with another's.
+            const SLOW: &[(u64, u64)] = &[
+                (0x1b6b_60c0_6cc8_05f6, 0x47c1_f439_a965_9fb2),
+                (0x3683_31bf_27e5_c864, 0xd04c_161f_e109_1e46),
+                (0x62e8_56c6_611a_b747, 0xfdd3_0ed8_1d08_0a95),
+                (0x1f3d_718d_68b9_047a, 0x6491_d42c_b03d_d9e9),
+                (0x407b_6454_22fe_0b55, 0x6fb4_3c40_0aab_b17e),
+                (0x812e_a12b_1380_ca7b, 0x7532_a5e3_b523_654e),
+                (0x9a82_d35d_8f2d_2304, 0xff6e_9d7f_6ed2_098e),
+                (0x568f_6127_f080_ee1d, 0x69dd_4ed9_312b_354b),
+                (0xb322_1c6e_83c2_9dd8, 0x7405_138e_e71c_454c),
+                (0xd452_bb17_03eb_d422, 0x1cd1_ff1d_eac8_2878),
+            ];
+            for of in &all {
+                if of.mesh.zip(of.pixel).is_some_and(|pair| SLOW.contains(&pair)) {
+                    drop(self.pipelines.prepare(of, false));
+                    if self.drawn.as_ref().is_some_and(|d| d.fades(of)) {
+                        drop(self.pipelines.prepare(of, true));
+                    }
+                }
+            }
             for of in all.iter().filter(|of| of.compute.is_some_and(|h| known.insert(h))) {
                 drop(self.pipelines.prepare(of, false));
                 count += 1;
@@ -236,6 +258,9 @@ impl Programs {
         let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        if began.elapsed() >= Duration::from_millis(30) {
+            tracing::info!(quad, mesh = ?p.of.mesh, pixel = ?p.of.pixel, ms = began.elapsed().as_millis() as u64, "PC renderer: a draw waited for its program");
+        }
         slow::spent(On::Programs, began.elapsed());
         if !there {
             self.counts.late.fetch_add(1, Relaxed);

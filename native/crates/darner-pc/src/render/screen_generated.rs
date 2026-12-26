@@ -31,19 +31,20 @@ fn seen_at(drawn: &View, shows: &View) -> [f64; 2] {
     if clip[3].abs() < 1e-6 { [0.0; 2] } else { [part(0.5 * clip[0] / clip[3]), part(-0.5 * clip[1] / clip[3])] }
 }
 
-/// What the interface pins to things of the world (a marker over a car) goes along with the world in generated pictures and under Frame Warp.
-/// `POLKA_PINS_FOLLOW=0`: it stays where the engine drew it, as before.
+/// What the interface pins to things of the world (a marker over a car) can go along with the world in generated pictures and under Frame Warp:
+/// `POLKA_PINS_FOLLOW=1`. Without it the interface stays where the engine drew it, as Darner and LarpSandwich have it: all of it goes by one
+/// point 15 m ahead, so a text that belongs to the screen, and a marker that is nearer than that, stood at two places in turn and flickered
+/// (seen with two pictures to a frame, 12-26).
 fn pins_follow() -> bool {
     pins_by() != 0.0
 }
 
-/// `POLKA_PINS_FOLLOW=<number>`: how much of the way they go (1 without it; 0 or off: none).
+/// `POLKA_PINS_FOLLOW=<number>`: how much of the way they go (none without it; 0 or off: none).
 fn pins_by() -> f32 {
     static BY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *BY.get_or_init(|| match std::env::var("POLKA_PINS_FOLLOW").ok().as_deref().map(str::trim) {
-        None | Some("") => 1.0,
-        Some("off") => 0.0,
-        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(-4.0, 4.0)),
+        None | Some("") | Some("off") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-4.0, 4.0)),
     })
 }
 

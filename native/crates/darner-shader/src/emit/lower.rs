@@ -657,6 +657,23 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// The result `r` of a compare at `at`, as `by_hash::UNCOUNTED` has it.
+fn uncounted_result(s: &mut Shader, c: usize, uncounted: Option<super::by_hash::Uncounted>, within_count: &mut Option<V>, at: usize, r: V) -> Result<V, Why> {
+    let Some(u) = uncounted else {
+        return Ok(r);
+    };
+    if at == u.count {
+        *within_count = Some(r);
+        return Ok(s.m.bool(true));
+    }
+    let Some(&(_, is)) = u.past.iter().find(|e| e.0 == at) else {
+        return Ok(r);
+    };
+    let within = (*within_count).ok_or("a compare before its count")?;
+    let is = s.m.bool(is);
+    Ok(s.m.select(c, within, r, is))
+}
+
 struct Lower<'a> {
     darkening: super::postfx::Darkening,
     s: Shader,
@@ -886,6 +903,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// `by_hash::UNCOUNTED`, and what its count's compare was, once emitted.
+    uncounted: Option<super::by_hash::Uncounted>,
+    within_count: Option<V>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -3536,6 +3556,8 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
+            uncounted: super::by_hash::current_lowering().uncounted,
+            within_count: None,
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
@@ -14331,6 +14353,7 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
+        let r = uncounted_result(&mut self.s, self.cur, self.uncounted, &mut self.within_count, inst.machine.offset, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }

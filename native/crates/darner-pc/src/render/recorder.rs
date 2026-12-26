@@ -1318,6 +1318,7 @@ impl Recorder {
             }
             if rr::on() {
                 self.even_out(pipe);
+                self.own_rays(pipe);
             }
         }
     }

@@ -716,8 +716,11 @@ impl Chain {
     /// `paced`: a thread of ours sees to the time, and nobody waits here.
     fn present(&self, paced: bool) -> windows::core::Result<()> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced { 0 } else { refresh::interval() };
-        let (interval, how) = match (interval, !even && self.past_refresh()) {
+        // (Where the player wants presents held by the screen's refresh, none goes past it: with generated pictures our own thread keeps the
+        // time and no present waits, but it must not tear either. It did, whatever the option said.)
+        let held = refresh::interval();
+        let interval = if paced { 0 } else { held };
+        let (interval, how) = match (interval, !even && held == 0 && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),
         };
@@ -752,6 +755,8 @@ struct Laid<'a> {
     over: Option<Part<'a>>,
     /// On a screen in HDR: how bright white is that nobody made for it (nits). 0: the screen is none.
     white: f32,
+    /// How far the world is from where the interface was drawn for, in parts of the picture (`pinned` in `shaders/screen.hlsl`).
+    pinned: [f32; 2],
 }
 
 /// What is drawn.
@@ -790,7 +795,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 15, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 18, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -974,7 +979,8 @@ impl Pass {
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let constants =
-                [slot, slot + 1, what, laid.white.to_bits(), width, height, wanted.times().to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits()];
+                [slot, slot + 1, what, laid.white.to_bits(), width, height, wanted.times().to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), 0, laid.pinned[0].to_bits(), laid.pinned[1].to_bits()];
+            // (The 0: two numbers together begin a new row of four in the shader's constants.)
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);

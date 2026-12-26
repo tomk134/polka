@@ -29,6 +29,7 @@ use crate::title::get;
 
 mod energy;
 mod glass;
+mod own;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -158,6 +159,40 @@ pub(super) unsafe fn filters_off(base: usize) {
     BASE.store(base, Relaxed);
 }
 
+/// `POLKA_RR_TRIAL=1`: every six seconds another part of what is done for mirrored light is left out, and the log says which, so that a look
+/// at the screen (or a recording of it) says which part a fault comes from. 0: all of it; 1: without each point's own ray at glass and
+/// water; 2: without the guides of glass; 4: without the brightness of the engine.
+pub(super) fn trial() -> u32 {
+    static ON: OnceLock<Option<Instant>> = OnceLock::new();
+    static NOW: AtomicU32 = AtomicU32::new(0);
+    let Some(began) = ON.get_or_init(|| std::env::var("POLKA_RR_TRIAL").is_ok_and(|v| v.trim() == "1").then(Instant::now)) else { return 0 };
+    const PARTS: [u32; 6] = [0, 1, 0, 2, 0, 4];
+    let part = PARTS[(began.elapsed().as_secs() / 6) as usize % PARTS.len()];
+    if NOW.swap(part, Relaxed) != part {
+        tracing::info!("Ray Reconstruction: trial: {}", match part {
+            1 => "without each point's own ray at glass and water",
+            2 => "without the guides of glass",
+            4 => "without the engine's brightness of mirrored light",
+            _ => "everything",
+        });
+    }
+    part
+}
+
+/// Whether the engine's reflections are the raw ones.
+pub(crate) fn is_raw() -> bool {
+    RAW.load(Relaxed)
+}
+
+/// The engine's own filters stay for this start; the key can still switch them.
+///
+/// # Safety
+/// The program of this build is mapped at `base`.
+pub(super) unsafe fn filters_kept(base: usize) {
+    RAW.store(false, Relaxed);
+    BASE.store(base, Relaxed);
+}
+
 /// Where the program is, once its filters were looked at.
 static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -170,6 +205,11 @@ pub(crate) fn switch_raw() -> Option<bool> {
         return None;
     }
     let raw = !RAW.load(Relaxed);
+    // (Raw ones at half of each side, with nothing that makes them larger, are broken ones: they need what the start puts in place.)
+    if raw && !crate::engine::full_rays::installed() {
+        tracing::info!("Ray Reconstruction: raw reflections stay off: this start did not put full-size tracing in place; they come with the next start");
+        return None;
+    }
     let pick = crate::engine::full_rays::pick();
     let all = build.denoiser_filters.iter().chain(build.raw_reflections).map(|p| (base + p.rva, p.expect, p.write)).chain([(base + pick.0, &pick.1[..], &pick.2[..])]);
     // Those that are not yet as wanted. (One that was never taken is left as it is.)
@@ -517,7 +557,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, String> {
     let (view, sure) = camera(told, w, now).ok_or("the engine's camera is not found")?;
     let mirrored = mirrored(told, w, now);
     // (It costs the picture nothing: it is made as if there was none.)
-    let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
+    let glass = if mirrored.is_some() && trial() & 2 == 0 { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
     Ok(Found { view, sure, surfaces: textures, mirrored, water: water(told, w, now), glass, depth: w.depth.clone() })
 }
 

@@ -165,7 +165,9 @@ pub(super) fn shown() {
         let memory = super::card::memory();
         let became = became();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones{became}"));
-        tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
+        // (A window behind another is held to fewer frames by some drivers and overlays: a log said nothing of it.)
+        let behind = if in_front() { "" } else { "; the game's window is not in front" };
+        tracing::info!("{past}{all}{}{behind}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
         super::driver_threads::line();
         if world_drawn() {
@@ -283,6 +285,18 @@ impl Rate {
         let past = Past { frames: self.frames, gone, longest: self.longest, long: self.long, draws: drawn.saturating_sub(self.drawn) };
         *self = Rate { slow: std::mem::take(&mut self.slow), ..Rate::from(now, gone / past.frames, drawn) };
         Some(past)
+    }
+}
+
+/// Whether the window in front is one of this process.
+fn in_front() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain questions about a window that may be gone meanwhile, and a place for the answer.
+    unsafe {
+        let front = GetForegroundWindow();
+        !front.is_null() && GetWindowThreadProcessId(front, &mut process) != 0 && process == GetCurrentProcessId()
     }
 }
 

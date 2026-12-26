@@ -171,6 +171,10 @@ pub enum Ours {
     PadScanner,
     /// What the pad's mute button does: 0 nothing, 1 it takes the speaker's sounds to the normal output and back.
     PadMute,
+    /// The title's anisotropic samplers take 16 texels (else as many as it asks for).
+    Anisotropic16,
+    /// Reflections are traced for every pixel at every quality level, also without raw reflections.
+    FullReflections,
 }
 
 impl Target {
@@ -275,10 +279,10 @@ impl Ours {
             Ours::GameOutput => "windows",
             Ours::HeadphonesVolume => "5",
             Ours::SpeakersVolume | Ours::PadSpeakerVolume => "10",
-            Ours::PadSpeaker | Ours::PadPhone | Ours::PadScanner => "on",
+            Ours::PadSpeaker | Ours::PadPhone | Ours::PadScanner | Ours::Anisotropic16 => "on",
             Ours::PadSpeakerInGame => "25%",
             Ours::PadMute => "off",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch | Ours::FullReflections => "off",
         }
     }
 }
@@ -1783,6 +1787,24 @@ pub const SETTINGS: &[Setting] = &[
         &[c("off", 0.0), c("controller speaker", 1.0)],
         When::Now,
         Some("POLKA_DS_MUTE_BUTTON"),
+    ),
+    ours(
+        "anisotropic_filtering",
+        "16x anisotropic filtering",
+        "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the title's own, lower levels.",
+        Ours::Anisotropic16,
+        &[c("on", 1.0), c("off", 0.0)],
+        When::Start("the title's samplers are made with it once, at start"),
+        Some("POLKA_ANISO_16"),
+    ),
+    ours(
+        "full_reflections",
+        "Full-detail reflections",
+        "Traces ray-traced reflections for every pixel at every quality level, as the title's finest does. Costs GPU time. Raw reflections have it by themselves.",
+        Ours::FullReflections,
+        SWITCH,
+        When::Start("the title's quality table is changed at the start"),
+        Some("POLKA_FULL_REFLECTIONS"),
     ),
     ours(
         "aspect_ratio",

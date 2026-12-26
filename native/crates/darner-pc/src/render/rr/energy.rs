@@ -87,15 +87,21 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::dispatch`], right behind it, with nothing more to come into its list: that ends here.
     pub(in crate::render) unsafe fn even_out(&mut self, pipe: Pipe) {
-        if self.hashes()[0] != Some(RESOLVED) || !RAW.load(Relaxed) {
+        if self.hashes()[0] != Some(RESOLVED) || !RAW.load(Relaxed) || trial() & 4 != 0 {
             return;
         }
-        static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        // (Each reason once, and again when it works after it did not: one line at the start hid that it never ran for a whole session.)
+        static SAID: Mutex<Option<String>> = Mutex::new(None);
         // SAFETY: the caller's.
-        match unsafe { self.evened(pipe) } {
-            Ok(()) if !SAID[0].swap(true, Relaxed) => tracing::info!("Ray Reconstruction: mirrored light is as bright as the engine makes it"),
-            Err(why) if !SAID[1].swap(true, Relaxed) => tracing::warn!("Ray Reconstruction: mirrored light may be too bright: {why}"),
-            _ => {}
+        let now = unsafe { self.evened(pipe) }.err().unwrap_or_default();
+        let mut said = held(&SAID);
+        if said.as_deref() != Some(now.as_str()) {
+            if now.is_empty() {
+                tracing::info!("Ray Reconstruction: mirrored light is as bright as the engine makes it");
+            } else {
+                tracing::warn!("Ray Reconstruction: mirrored light may be too bright: {now}");
+            }
+            *said = Some(now);
         }
     }
 
