@@ -111,6 +111,11 @@ light is left out, and the log says which.
 | F8 | vehicle camera auto-centre |
 | [ and ] | aim sensitivity |
 
+## Team
+
+- **tomk134**: lead developer.
+- **GASBOGAMES** ([GASBO-web](https://github.com/GASBO-web)): co-lead developer.
+
 ## Credits and licence
 
 GPL-3.0-or-later (see `LICENSE`). Polka uses code from these projects under the same licence:
