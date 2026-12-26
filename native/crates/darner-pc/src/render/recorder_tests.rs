@@ -38,6 +38,8 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    /// What they gave the card to do.
+    given: Given,
 }
 
 struct AtOnce {
@@ -64,7 +66,9 @@ impl Lists for AtOnce {
         listing::ran(open.name, 0);
         self.gpu.execute(&open.list);
         drop(allocator);
-        self.ran.lock().unwrap().tokens.push(token);
+        let mut ran = self.ran.lock().unwrap();
+        ran.tokens.push(token);
+        ran.given.join(open.drawn.given);
     }
     fn waste(&self, open: Open) {
         self.open.lock().unwrap().remove(&open.number);
@@ -616,7 +620,18 @@ fn what_is_written_where_nothing_is_bound_is_dropped() {
         // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
         unsafe { d.rec.dispatch([1, 1, 1], None) };
     }
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], Some(HIGH)) };
+    // A program whose pipeline the engine has not made yet.
+    let program = d.m.take(0x130);
+    put(program + 0xe8, layout);
+    put(program + 0x50, 0x200_0000_0000_0000u64);
+    d.set(at::PROGRAM, program);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
     assert_eq!(d.results(8), [5, 6, 0, 0, 0, 7, 0, 0]);
+    // (Plain, indirect, without numbers, without a pipeline.)
+    assert_eq!(d.ran.lock().unwrap().given.went(), [2, 1, 0, 1, 0, 0, 0]);
     d.rec.segment();
     d.r.frame();
     d.quiet();
@@ -1249,6 +1264,16 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     assert_eq!(d.memory(RESULTS + 0x100, 3), there[..3]);
     (0..=8).for_each(|_| d.r.frame());
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
+    {
+        let given = &d.ran.lock().unwrap().given;
+        // The target, the depth and its stencil; through the view that only tests nothing was cleared.
+        assert_eq!(given.moves(Moved::Cleared), (3, 256 + 256 + 64));
+        assert_eq!(given.moves(Moved::FromProcessor), (5, 256 + 16 + 64 + 4 * many.len() as u64 + 16));
+        // A level, a box of it, two levels, a level from rows, a whole texture; bytes three times.
+        assert_eq!(given.moves(Moved::Copied), (8, 256 + 32 + (256 + 64) + 256 + 256 + 24 + 8 + 12));
+        assert_eq!(given.moves(Moved::ForProcessor), (0, 0));
+        assert_eq!(given.went(), [3, 0, 0, 0, 0, 0, 0]);
+    }
     d.rec.segment();
     d.quiet();
 }

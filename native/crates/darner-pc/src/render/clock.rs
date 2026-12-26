@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::given::Given;
 use super::recorder::Open;
 use super::switched;
 use crate::d3d::err;
@@ -128,13 +129,16 @@ impl Drawn {
     }
 }
 
-/// The draws of a list by the kinds of their work.
+/// The draws of a list by the kinds of their work, and what else it gives the card to do.
 #[derive(Default)]
-pub(crate) struct Passes(HashMap<u64, Drawn>);
+pub(crate) struct Passes {
+    kinds: HashMap<u64, Drawn>,
+    pub(super) given: Given,
+}
 
 impl Passes {
     pub(crate) fn add(&mut self, kind: u64, draw: Draw) {
-        let d = self.0.entry(kind).or_default();
+        let d = self.kinds.entry(kind).or_default();
         d.draws += 1;
         d.masked += u64::from(draw.masked);
         d.meshes += u64::from(draw.mesh);
@@ -152,6 +156,7 @@ struct Sums {
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// The draws of those that draw.
     drawn: HashMap<u64, Drawn>,
+    given: Given,
     /// Lists beyond [`Clock::lists`].
     without: u64,
     /// Work that needed no mark: it was of the kind before it.
@@ -287,12 +292,12 @@ impl Clock {
     /// The list is closed next.
     pub(crate) fn close(&self, open: &mut Open) {
         self.closes(&open.list, open.number, &open.marks);
-        if !open.drawn.0.is_empty() {
-            let mut s = lock(&self.sums);
-            for (kind, drawn) in std::mem::take(&mut open.drawn).0 {
-                s.drawn.entry(kind).or_default().join(drawn);
-            }
+        let Passes { kinds, given } = std::mem::take(&mut open.drawn);
+        let mut s = lock(&self.sums);
+        for (kind, drawn) in kinds {
+            s.drawn.entry(kind).or_default().join(drawn);
         }
+        s.given.join(given);
     }
 
     fn closes(&self, list: &ID3D12GraphicsCommandList7, number: usize, marks: &[u64]) {
@@ -404,6 +409,13 @@ impl Clock {
         if let Err(why) = std::thread::Builder::new().name("card-times".into()).spawn(write) {
             tracing::warn!(%why, "PC renderer: no thread to write down the frame's work");
         }
+    }
+
+    /// What the card was given to do since the last report, which has to come behind this: it begins the count of frames anew.
+    pub(crate) fn given(&self) -> String {
+        let mut s = lock(&self.sums);
+        let given = std::mem::take(&mut s.given);
+        given.says(s.frames, &lock(&self.names))
     }
 
     /// What several of them went to, per frame.
@@ -583,7 +595,9 @@ pub(crate) fn frame_ends(world: bool) {
             *frames += 1;
             if *frames >= if trial { ON_TRIAL } else { TOGETHER } {
                 *frames = 0;
+                let given = clock.given();
                 tracing::info!("PC renderer: {}", clock.few());
+                tracing::info!("PC renderer: {given}");
             }
         }
         Look::Lands(left, _) => *left -= 1,
@@ -736,6 +750,7 @@ mod tests {
                 clock.mark(&mut open, 12, || "a small one".into());
                 // SAFETY: as above.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, 256) };
+                open.drawn.given.dispatch(11, super::super::given::Went::NoArguments, false);
                 clock.close(&mut open);
                 marks = open.marks;
             });
@@ -751,6 +766,9 @@ mod tests {
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);
         }
+        let given = clock.given();
+        assert!(given.contains("1.0 without arguments (1.0 a large copy)"), "{given}");
+        assert!(!clock.given().contains("without arguments"));
         let line = clock.line();
         assert!(line.contains("over 2 frames") && line.contains("a large copy") && line.contains("a small one"), "{line}");
         assert!(clock.line().contains("over 0 frames") && lock(&clock.sums).kinds.is_empty());
