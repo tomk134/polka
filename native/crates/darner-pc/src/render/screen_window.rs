@@ -62,6 +62,8 @@ pub(super) struct Frame {
     pub(super) presented: bool,
     /// Streamline makes pictures to it, behind which it is shown.
     pub(super) between: Option<Between>,
+    /// Where the world is in each generated picture, and in the frame's own, against where the interface was drawn for ([`Laid::pinned`]).
+    pub(super) pinned: (Vec<[f32; 2]>, [f32; 2]),
 }
 
 /// See the module.
@@ -678,7 +680,11 @@ impl Window {
         // SAFETY: a plain query.
         let (buffer, view) = &chain.targets[unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize];
         let over = frame.over.zip(pictures.over.as_ref()).map(|(bright, (t, _, format))| Part { texture: t, format: *format, bright });
-        let laid = Laid { under: Part { texture, format: pictures.format, bright: frame.bright }, over, white: chain.white };
+        let pinned = match one {
+            One::Generated(i) => frame.pinned.0.get(i).copied().unwrap_or_default(),
+            One::Real => frame.pinned.1,
+        };
+        let laid = Laid { under: Part { texture, format: pictures.format, bright: frame.bright }, over, white: chain.white, pinned };
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);

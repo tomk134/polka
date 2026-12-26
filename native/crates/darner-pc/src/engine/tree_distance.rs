@@ -79,6 +79,43 @@ unsafe fn scale_batch_def(def: usize) {
     }
 }
 
+/// `vmulss xmm0, xmm0, [rip + ...]`: the distance a tree's flat stand-in starts at, times the title's own tree quality (1). With the batches'
+/// distances scaled and this one not, the stand-in still came at the title's distance, in front of the model that was drawn farther now: the
+/// trees looked the same. (The site and its bytes are Coroq's `HANDOFF`, GPL-3.0-or-later.)
+const STAND_IN: usize = 0xDC_576F;
+const STAND_IN_TITLE: [u8; 8] = [0xC5, 0xFA, 0x59, 0x05, 0xC1, 0x79, 0xAF, 0x05];
+/// Constants of the title's, next to its 1.0, that the instruction can take instead: 2 and 4.
+const TWO: usize = 0x05FC_6EC4;
+const FOUR: usize = 0x05FC_6F88;
+
+/// The stand-ins start `scale` times as far, as the models end: for 2 and 4, which the title has constants for (between them: 2, above: 4).
+///
+/// # Safety
+/// `base` is the title's image, mapped, before its code runs.
+unsafe fn stand_ins(base: usize, scale: f32) {
+    let (at, by) = if scale >= 4.0 {
+        (FOUR, 4.0f32)
+    } else if scale >= 2.0 {
+        (TWO, 2.0)
+    } else {
+        tracing::info!("trees: the stand-ins start where the title starts them (below 2 there is no constant for them)");
+        return;
+    };
+    // SAFETY: by contract: inside the image.
+    let there = unsafe { ((base + at) as *const f32).read_unaligned() };
+    if there != by {
+        tracing::warn!("trees: title+{at:#x} is {there}, not {by}: the stand-ins start where the title starts them");
+        return;
+    }
+    let mut ours = STAND_IN_TITLE;
+    ours[4..].copy_from_slice(&((at as i64 - (STAND_IN as i64 + 8)) as i32).to_le_bytes());
+    // SAFETY: by contract; the old bytes are compared first.
+    match unsafe { darner_loader::patch(base + STAND_IN, &STAND_IN_TITLE, &ours) } {
+        Ok(()) => tracing::info!("trees: the flat stand-ins start {by} times as far"),
+        Err(e) => tracing::warn!("trees: the stand-ins start where the title starts them: {e}"),
+    }
+}
+
 /// Detours the batch init in the image at `base` (`POLKA_TREE_DISTANCE`, without it 1, which leaves them). Call before the
 /// title runs.
 pub(super) fn install(base: usize) {
@@ -103,7 +140,11 @@ pub(super) fn install(base: usize) {
     match unsafe {
         darner_loader::detour(base + BATCH_INIT, &BATCH_HEAD[..BATCH_DISPLACED], &[], batch_init as *const () as usize, &BATCH_ORIGINAL)
     } {
-        Ok(()) => tracing::info!("trees: batch init at title+{BATCH_INIT:#x} detoured; batch distances x{scale}"),
+        Ok(()) => {
+            tracing::info!("trees: batch init at title+{BATCH_INIT:#x} detoured; batch distances x{scale}");
+            // SAFETY: as above.
+            unsafe { stand_ins(base, scale) };
+        }
         Err(e) => tracing::warn!("trees: batch init at title+{BATCH_INIT:#x} not detoured: {e}"),
     }
 }

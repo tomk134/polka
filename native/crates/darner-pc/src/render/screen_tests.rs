@@ -324,6 +324,7 @@ fn drawn_as(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
             under: Part { texture: &under.resource, format: DXGI_FORMAT(under.format as i32), bright },
             over: over.map(|o| Part { texture: &o.resource, format: DXGI_FORMAT(o.format as i32), bright: false }),
             white,
+            pinned: [0.0; 2],
         };
         gpu.run(|l| {
             pass.draw(&gpu.device, l, 0, view, canvas, [under.title.width as u32, under.title.height], format, &laid, draws).unwrap();
@@ -564,7 +565,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
             let part = |t: &'static ID3D12Resource, format: u32, bright| Part { texture: t, format: DXGI_FORMAT(format as i32), bright };
             // (They outlive the call.)
             let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
-            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white };
+            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white, pinned: [0.0; 2] };
             pass.draw(&gpu.device, l, 0, view, Canvas::of(SIZE, None), SIZE, FORMAT, &laid, Draws::Whole).unwrap();
             barrier(l, &target, Use::Target, Use::CopiedFrom);
             read = Some(read_back(&gpu.device, l, &target).unwrap());

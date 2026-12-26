@@ -104,15 +104,45 @@ fn watched(mut command: Command, what: &str) -> Result<(std::process::ExitStatus
 /// The shader pack, made from the player's own files if it is not there yet.
 fn pack(places: &Places, game: &Path) -> Result<(), String> {
     let pack = places.bin.join("render.pack");
+    // Which programs the pack was made of. A pack of older ones is made anew by itself, so that nobody has to delete it by hand;
+    // the old one is kept beside it and comes back if the new one cannot be made. `POLKA_KEEP_PACK=1`: the pack stays as it is.
+    let (made, before) = (places.bin.join("render.pack.made"), places.bin.join("render.pack.before"));
+    let kept = std::env::var("POLKA_KEEP_PACK").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+    let current = std::fs::read_to_string(&made).is_ok_and(|of| of.trim() == PACK);
     if pack.is_file() {
-        return Ok(());
+        if current || kept {
+            return Ok(());
+        }
+        println!("Polka: the shader pack is of an older version: it is made anew.");
+        if let Err(e) = std::fs::rename(&pack, &before) {
+            println!("Polka: the old shader pack could not be set aside ({e}): it stays in use.");
+            return Ok(());
+        }
     }
     println!("Polka: making the shader pack from your game files. This happens once and takes a while.");
     let mut make = Command::new(places.bin.join("make-pack.exe"));
     make.arg(game).arg(&pack).arg("--threads").arg(threads().to_string());
-    tool(make, "making the shader pack")?;
-    if pack.is_file() { Ok(()) } else { Err("making the shader pack: it ended without a pack".into()) }
+    let done = tool(make, "making the shader pack").and_then(|_| if pack.is_file() { Ok(()) } else { Err("making the shader pack: it ended without a pack".to_owned()) });
+    match done {
+        Ok(()) => {
+            if let Err(e) = std::fs::write(&made, PACK) {
+                println!("Polka: {} could not be written ({e}): the pack is made again at the next start.", made.display());
+            }
+            if before.is_file() && let Err(e) = std::fs::remove_file(&before) {
+                println!("Polka: {} could not be removed: {e}", before.display());
+            }
+            Ok(())
+        }
+        Err(why) if before.is_file() => {
+            println!("Polka: {why}: the shader pack from before is used.");
+            std::fs::rename(&before, &pack).map_err(|e| format!("{why}; and the pack from before could not be put back: {e}"))
+        }
+        Err(why) => Err(why),
+    }
 }
+
+/// Changes whenever the programs in the pack do: a pack made for another value is made anew.
+const PACK: &str = "1.1.8-rc6";
 
 /// The game's Windows program, from the player's own copy (nothing happens if it is up to date).
 fn program(places: &Places, game: &Path) -> Result<PathBuf, String> {

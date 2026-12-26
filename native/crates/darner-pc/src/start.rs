@@ -17,7 +17,7 @@ use crate::system::{self, Game};
 use crate::{achievements, advice, engine, impulse, mods, online, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer, update_check};
 
 /// The release this build is of, for the log: a log says nothing else of which one a player has.
-pub(crate) const POLKA: &str = "1.1.8-rc5";
+pub(crate) const POLKA: &str = "1.1.8-rc6";
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.

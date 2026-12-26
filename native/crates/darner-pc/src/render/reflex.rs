@@ -403,10 +403,39 @@ static HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 fn held(began: Instant, slept: u64) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let between = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(began).map_or(0, |last| began.saturating_duration_since(last).as_micros() as u64);
+    stuck(slept, between);
     for (mean, now) in HELD.iter().zip([slept, between]) {
         let before = mean.load(Relaxed);
         mean.store(if before == 0 { now } else { (before * 15 + now) / 16 }, Relaxed);
     }
+}
+
+/// How many more ticks go without the driver's wait.
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Seen on an RTX 4060 (12-26) in the game's pause menu and map: 79 draws a frame, the card works 3 ms, and the driver's wait before each tick is
+/// 37 ms of a frame's 42.7, so the menu runs at 23 fps for as long as it is open; setting the mode anew does not end it. A wait of more than seven
+/// tenths of a frame of 35 ms or longer leaves the frame's own work under 13 ms, so nothing but the wait makes the frame that long. After thirty
+/// such ticks in a row the driver's wait is left out for the next 600. `POLKA_REFLEX_LET_GO=0`: never.
+fn stuck(slept: u64, between: u64) {
+    static IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+    static OFF_BY_PLAYER: OnceLock<bool> = OnceLock::new();
+    // (12-26, the same card on another day: 30.4 ms of 36.6 in the map, 27 fps. A limit of 30 frames a second makes frames of 33.3 ms, which stay
+    // under this.)
+    if between < 35_000 || slept * 10 < between * 7 {
+        IN_A_ROW.store(0, Relaxed);
+        return;
+    }
+    if IN_A_ROW.fetch_add(1, Relaxed) + 1 < 30 || *OFF_BY_PLAYER.get_or_init(|| std::env::var("POLKA_REFLEX_LET_GO").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+        return;
+    }
+    IN_A_ROW.store(0, Relaxed);
+    LET_GO.store(600, Relaxed);
+    tracing::warn!(
+        "Reflex: the driver's wait is {:.1} ms of each frame's {:.1} for thirty frames in a row: the next 600 frames go without it",
+        slept as f64 / 1000.0,
+        between as f64 / 1000.0
+    );
 }
 
 /// The card's clock says how much of a frame's time its graphics queue worked. Seen on an RTX 4060 with generated pictures (12-25): the driver's wait
@@ -456,6 +485,8 @@ fn tick_begins() {
         COUNTS[0].fetch_add(1, Relaxed);
         COUNTS[1].fetch_add(slept, Relaxed);
         COUNTS[2].fetch_max(slept, Relaxed);
+    } else if matches!(api, Api::Driver(_)) && LET_GO.load(Relaxed) > 0 {
+        LET_GO.fetch_sub(1, Relaxed);
     } else if SLEEPS.on() || matches!(api, Api::Streamline) {
         let began = Instant::now();
         let done = api.sleep(frame);

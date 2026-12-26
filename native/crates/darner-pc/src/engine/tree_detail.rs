@@ -65,7 +65,7 @@ const FEEDBACK_LEVELS: usize = 0x68B_D180;
 const TEXTURES_USUAL: &str = "4";
 const TEXTURES_MOST: f32 = 8.0;
 /// Without `POLKA_TREE_FADE`: metres the fade is wide.
-const FADE_USUAL: &str = "100";
+const FADE_USUAL: &str = "30";
 const FADE_MOST: f32 = 150.0;
 const MARK_LEVELS: usize = 0x6_DFE0;
 const LEVEL_ENDS: usize = 0x557_9CE0;
@@ -441,7 +441,10 @@ unsafe fn place(base: usize) -> Result<(), String> {
 }
 
 /// Without the variable: metres.
-const USUAL: &str = "200";
+// (10: measured at one place of the city at 2560x1440, the two passes that draw the world's surfaces took 9.2 ms of the card with 200, 8.8 with 100,
+// 6.5 with 40, 5.8 with 20 and 3.9 with the title's own ends; the frames a second went 29.7, 30.7, 32.7, 33.8, 35.1. What the eye minds from afar
+// are the flat stand-ins, which `tree_distance` moves away for about one frame a second.)
+const USUAL: &str = "10";
 
 /// Places the hooks in the image at `base` (`POLKA_TREE_DETAIL`: metres, without it 20; 0 leaves the trees alone). Call before the title runs.
 pub(super) fn install(base: usize) {

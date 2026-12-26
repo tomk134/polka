@@ -1,0 +1,10 @@
+# alone: the program has no other form.
+# After Coroq's lists (cbvs, srvs, tsrvs, tuavs) for the same program.
+user 10 shifts
+constants 128 0 6
+raw 128 0 1 288
+view 0 0 2 11
+view 1 0 3 2
+view 2 0 0 10
+unordered 0 0 5 11
+unordered 1 0 4 10

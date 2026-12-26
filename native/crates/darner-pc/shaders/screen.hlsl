@@ -24,6 +24,9 @@ cbuffer C : register(b0) {
     float beside;
     // How much lighter its dark parts get, on an ordinary screen (from Darner's planes.rs, GPL-3.0-or-later).
     float lift;
+    // How far what the interface pins to things of the world is from where the engine drew it, in parts of the picture: generated pictures and
+    // Frame Warp show the world elsewhere than the frame the interface was drawn for (src/render/screen_generated.rs).
+    float2 pinned;
 };
 SamplerState stretch : register(s0);
 
@@ -63,8 +66,17 @@ bool in_corner(float2 p) {
 // The interface at a place of the picture (0 to 1).
 float4 interface_at(Texture2D<float4> laid, float2 p) {
     float2 own = p;
+    if (any(pinned != 0.0)) {
+        // The middle of the picture goes along; the radar, the bars and what is written near the edges stay. Between them it goes along in part.
+        float2 lies = smoothstep(float2(0.02, 0.12), float2(0.06, 0.20), p) * (1.0 - smoothstep(float2(0.94, 0.80), float2(0.98, 0.88), p));
+        // The sight in the very middle stays too.
+        lies.x *= smoothstep(0.012, 0.03, length((p - 0.5) * float2(size.x / size.y, 1.0)));
+        // And the radar's corner, with a little around it.
+        lies.x *= 1.0 - (1.0 - smoothstep(CORNER.x + 0.03, CORNER.x + 0.08, p.x)) * smoothstep(CORNER.y - 0.12, CORNER.y - 0.06, p.y);
+        own -= pinned * lies.x * lies.y;
+    }
     if (fit != 1.0)
-        own.x = (p.x - (1.0 - fit) * 0.5) / fit;
+        own.x = (own.x - (1.0 - fit) * 0.5) / fit;
     float4 c = own.x < 0.0 || own.x > 1.0 ? 0.0 : laid.SampleLevel(stretch, own, 0.0);
     if (radar > 0.0) {
         if (in_corner(own))

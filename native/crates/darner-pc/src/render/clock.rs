@@ -357,10 +357,12 @@ impl Clock {
         text.insert_str(text.len() - "; the longest:".len(), &format!("; all draws together:{}", every.says(frames)));
         let mut kinds: Vec<_> = s.kinds.iter().map(|(&(queue, kind), &(ticks, times))| (ticks, times, queue, kind)).collect();
         kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
-        let others = &kinds[kinds.len().min(LONGEST)..];
+        // (`POLKA_CLOCK_KINDS=<number>`: so many are named, for looking at the many small ones.)
+        let longest = std::env::var("POLKA_CLOCK_KINDS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(LONGEST);
+        let others = &kinds[kinds.len().min(longest)..];
         let times: u64 = others.iter().map(|k| k.1).sum();
         let rest = format!(" | and {:.2} ms in {} more kinds ({:.0}x)", ms(others.iter().map(|k| k.0).sum()), others.len(), times as f64 / s.frames.max(1) as f64);
-        for (ticks, times, queue, kind) in kinds.into_iter().take(LONGEST) {
+        for (ticks, times, queue, kind) in kinds.into_iter().take(longest) {
             let name = names.get(&kind).map_or("?", |n| n.as_str());
             text.push_str(&format!(" | {:.2} ms ({:.0}x{}) {name}", ms(ticks), times as f64 / s.frames.max(1) as f64, if queue == 1 { ", compute" } else { "" }));
             text.extend(s.drawn.get(&kind).map(|d| d.says(frames)));
