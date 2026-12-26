@@ -1261,6 +1261,9 @@ impl Recorder {
                 return;
             }
             self.tracker.emit(&list);
+            if super::pt::requested() && let Some(hash) = self.hashes()[0] {
+                super::pt::observe(hash, pipe == Pipe::Async, groups, indirect);
+            }
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -2441,6 +2444,7 @@ impl Recorder {
                     }
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
+                    Source::Reflection { dword } => if dword == 1 { super::rr::kept_rays() } else { 0 },
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

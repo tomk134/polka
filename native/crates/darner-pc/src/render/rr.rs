@@ -107,7 +107,9 @@ impl Addition {
 /// The water's surface; the mask of pixels whose past counts less; where mirrored things were; a picture without broken numbers.
 static WATER_TOO: Addition = Addition::new("POLKA_RR_WATER");
 static MASK: Addition = Addition::new("POLKA_RR_MASK");
-static MOTION: Addition = Addition::new("POLKA_RR_SPECULAR_MOTION");
+// (Not unless `POLKA_RR_SPECULAR_MOTION=1`: it is reckoned before glass gets its own guides, so a pane had the movement of what lies behind it, and on
+// metal and paint it changes with each ray's hit: grain while the camera moves. larp-more-better hands none over and is still there.)
+static MOTION: Addition = Addition::for_trying("POLKA_RR_SPECULAR_MOTION");
 static CLEAN: Addition = Addition::new("POLKA_RR_CLEAN");
 
 /// Whether the library has it for this card (`why`: what it says otherwise).
@@ -179,6 +181,20 @@ pub(super) fn trial() -> u32 {
     part
 }
 
+/// How many of every four pixels keep their reflection's ray, for the program that deals them out ([`super::plan::Source::Reflection`]): all four
+/// for opaque things, glass and water while reflections are raw. The engine gives fewer where its budget is short, another choice of pixels in
+/// each view, and its own filters hid that: raw ones showed it as reflections that come and go. (larp-more-better, LarpSandwich and Tequila keep
+/// all of them as well.) Not with `POLKA_KEEP_RAYS=0`.
+pub(crate) fn kept_rays() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("POLKA_KEEP_RAYS").map_or(true, |v| v.trim() != "0");
+        tracing::info!("Ray Reconstruction: {}", if on { "every reflection ray is kept while they are raw" } else { "rays are dealt out as the engine does (POLKA_KEEP_RAYS=0)" });
+        on
+    });
+    if on && is_raw() && crate::engine::full_rays::installed() { 0x444 } else { 0 }
+}
+
 /// Whether the engine's reflections are the raw ones.
 pub(crate) fn is_raw() -> bool {
     RAW.load(Relaxed)
@@ -206,8 +222,9 @@ pub(crate) fn switch_raw() -> Option<bool> {
     }
     let raw = !RAW.load(Relaxed);
     // (Raw ones at half of each side, with nothing that makes them larger, are broken ones: they need what the start puts in place.)
-    if raw && !crate::engine::full_rays::installed() {
-        tracing::info!("Ray Reconstruction: raw reflections stay off: this start did not put full-size tracing in place; they come with the next start");
+    // (Nor are they switched off there: a card stopped answering 16 s after that, in a start that had the engine's filters.)
+    if !crate::engine::full_rays::installed() {
+        tracing::info!("Ray Reconstruction: raw reflections stay as they are: this start did not put full-size tracing in place; the key works after a start with them on");
         return None;
     }
     let pick = crate::engine::full_rays::pick();

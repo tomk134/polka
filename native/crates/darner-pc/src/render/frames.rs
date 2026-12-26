@@ -291,12 +291,20 @@ impl Rate {
 /// Whether the window in front is one of this process.
 fn in_front() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
     let mut process = 0;
     // SAFETY: plain questions about a window that may be gone meanwhile, and a place for the answer.
     unsafe {
         let front = GetForegroundWindow();
-        !front.is_null() && GetWindowThreadProcessId(front, &mut process) != 0 && process == GetCurrentProcessId()
+        let ours = !front.is_null() && GetWindowThreadProcessId(front, &mut process) != 0 && process == GetCurrentProcessId();
+        // (Which program took the front: by its window's class, not its title, which may say what the player reads.)
+        static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+        if LAST.swap(process, std::sync::atomic::Ordering::Relaxed) != process && !ours {
+            let mut class = [0u16; 64];
+            let n = if front.is_null() { 0 } else { GetClassNameW(front, class.as_mut_ptr(), class.len() as i32).max(0) as usize };
+            tracing::info!("in front of the game's window: a window of the class {:?} (process {process})", String::from_utf16_lossy(&class[..n]));
+        }
+        ours
     }
 }
 

@@ -48,6 +48,7 @@ pub mod pack;
 pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;
+pub(crate) mod pt;
 pub mod rootsig;
 pub(crate) mod rr;
 pub mod values;

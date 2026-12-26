@@ -25,6 +25,9 @@ pub enum Source {
     RawShifts,
     /// The first group in x of the dispatch.
     FirstGroupX,
+    /// For the program that deals the reflections' rays out: word 1 says how many of every four pixels keep their ray (four bits for opaque
+    /// things, glass and water each; nought: as the engine deals them), word 0 a frame's number, which only fewer than four need.
+    Reflection { dword: u32 },
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },

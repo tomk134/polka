@@ -52,9 +52,12 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The player wants reflections at full size also where the engine's own filters stay.
 static WANTED: AtomicBool = AtomicBool::new(false);
 
+/// Every row of the table was changed. (Not the same as `BASE`: that is there before the rows are written, for the hooks.)
+static READY: AtomicBool = AtomicBool::new(false);
+
 /// Full-size tracing is in place for this run.
 pub(crate) fn installed() -> bool {
-    BASE.load(Relaxed) != 0
+    READY.load(Relaxed)
 }
 
 /// The player's choice ([`darner_game::settings::Ours::FullReflections`]); counts at the start.
@@ -111,6 +114,7 @@ pub(crate) unsafe fn install_filtered(base: usize) {
             for n in 0..CONSOLES {
                 darner_loader::patch(row(n), &HALF, &FULL).map_err(|e| format!("row {n} of its table: {e}"))?;
             }
+            READY.store(true, Release);
             Ok(())
         })()
     };
@@ -251,6 +255,7 @@ unsafe fn place(base: usize, all: bool) -> Result<(), String> {
             }
         }
         ((base + ENLARGE) as *mut u8).write_volatile(0);
+        READY.store(true, Release);
         if all && let Err(e) = darner_loader::patch(base + PICK, &LOOKS_FIRST, &TRACES_ALL) {
             tracing::warn!("raw reflections: rays are looked for in the picture first: {e}");
         }

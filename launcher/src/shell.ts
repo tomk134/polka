@@ -1040,6 +1040,7 @@ function mountShell(): void {
           </button>`).join('')}
         </nav>
         <div class="grow" data-tauri-drag-region></div>
+        <button type="button" class="btn" data-action="open-link" data-link="fluxer" title="fluxer.gg/9Ef1mNl0">Fluxer</button>
       </header>
       <div id="section-tabs" class="tabs" hidden></div>
       <main class="canvas" id="canvas">

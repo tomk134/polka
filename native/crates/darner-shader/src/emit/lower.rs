@@ -143,6 +143,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     let rr = super::rr_enabled();
     if !rr {
+        // (The native renderer has raw reflections without `DARNER_RR`: of all that belongs to it, it needs the word by which every ray is kept.
+        // Nought there is the title's own budget.)
+        if digest == super::RAY_BUDGET_CULL && parts.native.stage == HwStage::Cs {
+            return lower_with_settings(parts, LowerSettings { ray_budget_mask: true, ..LowerSettings::default() });
+        }
         return lower(parts);
     }
     let mut settings = LowerSettings {

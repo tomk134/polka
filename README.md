@@ -3,7 +3,9 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Release candidate: [Polka v1.1.8-rc1](https://github.com/tomk134/polka/releases/tag/v1.1.8-rc1-native) (not everything in it has been run yet). Latest full release: [Polka v1.1.7](https://github.com/tomk134/polka/releases/tag/v1.1.7-native).
+Release candidate: [Polka v1.1.8-rc5](https://github.com/tomk134/polka/releases/tag/v1.1.8-rc5-native) (not everything in it has been run yet). Latest full release: [Polka v1.1.7](https://github.com/tomk134/polka/releases/tag/v1.1.7-native).
+
+Community: [Fluxer](https://fluxer.gg/9Ef1mNl0).
 
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
@@ -87,7 +89,10 @@ are taken. `POLKA_LIGHT=off`: bounced light as the game has it. `POLKA_LIGHT=cri
 1080 rows it is the game's own by itself). `POLKA_SHADOW_REACH=20`: the sun's sharp shadows reach 20 m further, and are coarser near you.
 `POLKA_RAW_FROM_1080=1`: raw reflections only when the picture is drawn with 1080 rows or more (below that the game's own filters stay).
 `POLKA_RAW_FINEST=0`: the game's reflection quality stays as it is while raw reflections are on (they hold it at Ultra, which costs the card more).
-`POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
+`POLKA_KEEP_RAYS=0`: while reflections are raw the game deals their rays out by its own budget again (fewer rays, faster, reflections
+can come and go). `POLKA_RR_SPECULAR_MOTION=1`: Ray Reconstruction is told again how mirrored things moved (off since rc3: grain on glass
+and metal while moving). `POLKA_PATH_TRACING=1`: the first step of path traced light after VIPT: the game's passes it needs are looked for and written in the
+log; nothing is drawn with them yet. `POLKA_PINS_FOLLOW=1`: markers pinned to the world go along with it in generated pictures (texts on the screen may stand double).
 `POLKA_RAYS_ON_SCREEN=1`: reflections look in the picture first (a little faster, worse mirrors). `POLKA_OWN_RAYS=0`: glass and water without
 the pass that gives each point its own ray. `POLKA_RR_TRIAL=1`: for finding faults: every six seconds one part of what is done for mirrored
 light is left out, and the log says which.
@@ -119,3 +124,4 @@ GPL-3.0-or-later (see `LICENSE`). Polka uses code from these projects under the 
 - **LarpSandwich Native** (MochaMishu) and **Clyxly Native** (tikD1337): the driver's background threads kept off the game's cores,
   the profile build switch.
 - **Beer / larp-more-better**: the Ray Reconstruction hand-off ideas.
+- **VIPT** (noasden): the list of the game's lighting passes that the first step of path tracing looks for (`render/pt.rs`).
