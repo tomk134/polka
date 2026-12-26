@@ -16,8 +16,9 @@ use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Pairs that hold fewer groups at a time than this take part. `POLKA_MESH_TRIM`: those below [`ENOUGH`] unset or with `1`, none with `0`, every
-/// pair that gets more of them with `all`. NVIDIA only: [`groups`] was measured there.
+/// Pairs that hold fewer groups at a time than this take part. `POLKA_MESH_TRIM`: none unset or with `0`, those below [`ENOUGH`] with `1`, every
+/// pair that gets more of them with `all`. NVIDIA only: [`groups`] was measured there. (Off unless asked for: on an RTX 5070 Ti the card's time
+/// for a frame was the same with it, 12-25, and its pairs have other names than those a PC has kept, so they came from disk in the middle of play.)
 fn below() -> u32 {
     static BELOW: OnceLock<u32> = OnceLock::new();
     *BELOW.get_or_init(|| wanted("POLKA_MESH_TRIM"))
@@ -30,9 +31,9 @@ fn wanted(switch: &str) -> u32 {
 
 fn asked(value: &str) -> u32 {
     match value.trim() {
-        "0" | "off" | "false" => 0,
+        "1" | "on" | "true" => ENOUGH,
         "all" => u32::MAX,
-        _ => ENOUGH,
+        _ => 0,
     }
 }
 
