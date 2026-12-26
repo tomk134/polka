@@ -309,6 +309,9 @@ impl Submission {
         // (By itself: which of the two takes long now and then is another matter.)
         slow::spent(On::Mapped, began.elapsed());
         let hands = Instant::now();
+        if which == 0 {
+            super::lead::sent(g.signalled + 1);
+        }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
@@ -366,6 +369,9 @@ impl Submission {
                         // SAFETY: memory of the title's, which its card's queue was told to write.
                         unsafe { AtomicU32::from_ptr(address as *mut u32) }.store(value, Release);
                     }
+                }
+                if card.kind == 0 {
+                    super::lead::done(l.n);
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
                 l.word.reached(l.value);

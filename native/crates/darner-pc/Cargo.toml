@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Writes what a build with `-Cprofile-generate` counted (src/system/profile.rs).
+profile = []
+
 [dependencies]
 blake3.workspace = true
 darner-coop.workspace = true

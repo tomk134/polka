@@ -44,7 +44,7 @@ use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
-use super::{joined, rectangles, rootsig, sampler_places, values};
+use super::{joined, meshtrim, rectangles, rootsig, sampler_places, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -1063,9 +1063,16 @@ impl Recipe {
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
         let name = compiled::name(self.name, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
+        // (What is left out of the two follows from them, and need not be worked out to know the name.)
+        let name = if self.trims(first, pixel) { compiled::name(name, meshtrim::version()) } else { name };
         // (The stage between them is ours, and may change from one version of this program to the next.)
         let between = if self.rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
         between.map_or(name, |stage| compiled::name(name, mark(stage)))
+    }
+
+    /// Whether the mesh program hands on so much that is not read that the card would hold more of its groups without ([`meshtrim`]).
+    fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
+        self.programs.first.stage == Stage::Mesh && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1079,6 +1086,8 @@ impl Recipe {
     where
         F: FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>,
     {
+        let trimmed = pixel.filter(|_| self.trims(first, pixel)).and_then(|pixel| meshtrim::trim(first, pixel));
+        let (first, pixel) = trimmed.as_ref().map_or((first, pixel), |[first, pixel]| (first, Some(pixel)));
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
         if let Some(b) = before {

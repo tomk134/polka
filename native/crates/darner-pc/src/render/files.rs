@@ -573,6 +573,8 @@ struct Counts {
 
 /// See the module.
 pub(crate) struct Files {
+    /// The thread that lays loaded textures out, which whoever waits for a texture lends his rank ([`super::lend`]).
+    ranks: super::lend::Ranks,
     card: Arc<Card>,
     books: Mutex<Books>,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
@@ -655,9 +657,30 @@ fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
     Some(FileTexture { words: tex.view(words)?, there: tex.there()? })
 }
 
-/// See [`RESERVE`].
+/// See [`RESERVE`]. A card with more than [`PLENTY`] leaves a third of what is beyond it, too: a player's RTX 4090 was filled to 22.4 of 23.3 GB within
+/// half an hour and stayed there for three hours, and lost its device once at that point. After Darner v2026.12.25.01 (GPL-3.0-or-later), where a card
+/// of 24 GB stood still for half a second every few seconds once it was filled up to its last gigabyte.
 fn reserve(budget: u64) -> u64 {
-    (budget / 10).clamp(RESERVE[0], RESERVE[1]) + generated(budget)
+    const PLENTY: u64 = 12 << 30;
+    ((budget / 10).clamp(RESERVE[0], RESERVE[1]) + generated(budget)).max(budget.saturating_sub(PLENTY) / 3)
+}
+
+/// The most bytes of textures nobody shows that stay for a later use, whatever room there is: 256 MiB on a card with less than 10 GiB for the game,
+/// 768 MiB below 18, 1536 MiB above. `POLKA_KEPT_MIPS_MB=<MiB>`: so much. (Without it they filled the card to its reserve: 6.1 GB of them on a
+/// player's RTX 4090, and whatever came then, an effect or another program's window, had to wait for them to go.) The rule and its numbers are
+/// Tequila v0.7.0's (`native/crates/tequila-pc/src/render/files.rs`, `kept_ceiling`; GPL-3.0-or-later).
+fn kept_cap(budget: Option<u64>) -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("POLKA_KEPT_MIPS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    if let Some(mb) = asked {
+        return mb.saturating_mul(1 << 20);
+    }
+    match budget {
+        Some(b) if b < (10 << 30) => 256 << 20,
+        Some(b) if b < (18 << 30) => 768 << 20,
+        Some(_) => 1536 << 20,
+        None => UNTOLD,
+    }
 }
 
 /// More of it on a card of 8 GB that generates pictures: what frame generation keeps of earlier frames is not to be pressed out by textures, as it was
@@ -692,6 +715,7 @@ impl Files {
             loads: Default::default(),
             staged: AtomicUsize::new(0),
             round: Mutex::new((Instant::now(), 0)),
+            ranks: Default::default(),
             frame: AtomicU64::new(0),
             counts: Counts::default(),
             odd: Mutex::default(),
@@ -1245,6 +1269,7 @@ impl Files {
 
     /// Lays loaded textures and those in the title's memory out, and looks after the latter, until the process ends.
     pub(crate) fn work_loads(&self) {
+        self.ranks.join();
         loop {
             let load = {
                 let mut all = lock(&self.loads.0);
@@ -1284,6 +1309,9 @@ impl Files {
             let others = used.saturating_sub(spare + kept);
             budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
         });
+        let most = most.min(kept_cap(budget.map(|(budget, _)| budget)));
+        // (Or Windows hardly any memory left to promise: what lies on the card counts there too.)
+        let most = most.min(super::promise::may_stay(kept, spare));
         let gone = books.store.trim(most, if super::card::short() { u64::MAX } else { AT_A_TIME });
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
@@ -1363,6 +1391,7 @@ impl Files {
     /// Waits until something is so that textures which arrive make so. Whether it is.
     pub(crate) fn wait(&self, limit: Duration, mut so: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + limit;
+        let mut lent = None;
         let mut done = lock(&self.done.0);
         loop {
             if so() {
@@ -1371,6 +1400,9 @@ impl Files {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
+            }
+            if lent.is_none() {
+                lent = Some(self.ranks.lend());
             }
             done = self.done.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }

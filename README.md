@@ -3,7 +3,7 @@
 Polka is a native Windows port of the game. The game's own code runs as a Windows program and draws straight on Direct3D 12
 through a renderer written for it. There is no translation layer in between.
 
-Latest release: [Polka v1.1.5](https://github.com/tomk134/polka/releases/tag/v1.1.5-native).
+Latest release: [Polka v1.1.6](https://github.com/tomk134/polka/releases/tag/v1.1.6-native).
 
 **No game files are in this repository, and none are in any release.** You need your own copy of the game (console build 1.0.2.1).
 
@@ -95,4 +95,6 @@ GPL-3.0-or-later (see `LICENSE`). Polka uses code from these projects under the 
   Frame Warp work, the tree fix.
 - **Tequila** (recompdev), **Coroq** (InternalEXE), **Fidelity**, **Nerr**, **Hustler** and **CoinTosser**: fixes and renderer
   work taken from each; the files say where.
+- **LarpSandwich Native** (MochaMishu) and **Clyxly Native** (tikD1337): the driver's background threads kept off the game's cores,
+  the profile build switch.
 - **Beer / larp-more-better**: the Ray Reconstruction hand-off ideas.

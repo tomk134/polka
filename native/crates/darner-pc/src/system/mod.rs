@@ -14,6 +14,7 @@ pub(crate) mod memory;
 mod movies;
 mod network;
 pub(crate) mod pieces;
+pub(crate) mod profile;
 pub mod program;
 mod reads;
 mod reads_shield;

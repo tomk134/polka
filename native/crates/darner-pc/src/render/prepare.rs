@@ -89,8 +89,9 @@ struct Ready {
 }
 
 impl Ready {
-    /// (It goes up with the list of what others drew with: that says which pipelines fade, [`super::ahead::in_order`].)
-    const TAG: &[u8; 8] = b"PLKDONE2";
+    /// (It goes up with the list of what others drew with: that says which pipelines fade, [`super::ahead::in_order`]. And with what is made of a
+    /// pipeline before it is compiled: 3 with [`super::meshtrim`], whose pairs have other names.)
+    const TAG: &[u8; 8] = b"PLKDONE3";
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {

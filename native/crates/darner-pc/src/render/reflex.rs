@@ -366,6 +366,36 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 /// be shown: 51 pictures a second instead of 125 (12-25). So it is on unless that is to be measured again.
 static SLEEPS: Switch = Switch::new("POLKA_REFLEX_SLEEP", "the game's tick waits as long as the driver says (Reflex)");
 
+/// We make pictures between the engine's ourselves (not Streamline).
+static GENERATES: AtomicBool = AtomicBool::new(false);
+
+/// The driver takes each present of a generated picture for a frame, and its wait before a tick is then nothing or most of a frame. (As Darner has it.)
+static OWN_WAIT: Switch = Switch::new("POLKA_OWN_WAIT", "while pictures are generated a tick waits by our own reckoning, not the driver's (Reflex)");
+
+/// Whether we make pictures between the engine's from here on.
+pub(super) fn generates(ours: bool) {
+    if GENERATES.swap(ours, Relaxed) != ours {
+        super::lead::anew();
+        if ACTIVE.load(Relaxed)
+            && OWN_WAIT.on()
+            && let Some(Ok(api @ Api::Driver(_))) = API.get()
+        {
+            // (Its own way to wait would only come on top of ours. Boost and the markers stay.)
+            let answer = api.mode(!ours, GIVEN.load(Relaxed) == BOOST);
+            tracing::info!(
+                "Reflex: {} ({})",
+                if ours { "pictures are generated, and the wait before a tick is ours from here on" } else { "no pictures are generated, and the wait before a tick is the driver's again" },
+                answer.map_or_else(|why| format!("refused: {why}"), |()| "done".to_owned())
+            );
+        }
+    }
+}
+
+/// Whether ticks wait by our own reckoning ([`super::lead`]).
+pub(super) fn ours() -> bool {
+    ACTIVE.load(Relaxed) && GENERATES.load(Relaxed) && OWN_WAIT.on() && matches!(API.get(), Some(Ok(Api::Driver(_))))
+}
+
 /// Lately, in microseconds: how long the driver's wait before a tick was, and how long it was from one tick to the next. (Each a mean that follows
 /// slowly.)
 static HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -388,7 +418,9 @@ pub(super) fn card_worked(worked_ms: f64, all_ms: f64) {
     static OFF_BY_PLAYER: OnceLock<bool> = OnceLock::new();
     const LONG: u64 = 40_000;
     let [slept, between] = [HELD[0].load(Relaxed), HELD[1].load(Relaxed)];
-    if !ACTIVE.load(Relaxed) || between < LONG || slept * 10 < between * 6 || worked_ms >= all_ms * 0.55 {
+    // (`all_ms` is the time the card's work spans, not the frame's: a frame of 48 ms whose work spans 36 would look busy by it.)
+    let _ = all_ms;
+    if !ACTIVE.load(Relaxed) || ours() || between < LONG || slept * 10 < between * 6 || worked_ms * 1000.0 >= between as f64 * 0.75 {
         return;
     }
     if *OFF_BY_PLAYER.get_or_init(|| std::env::var("POLKA_REFLEX_ANEW").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
@@ -417,7 +449,14 @@ fn tick_begins() {
     let Some(api) = api() else { return };
     let frame = number();
     // (Streamline paces its pictures by it.)
-    if SLEEPS.on() || matches!(api, Api::Streamline) {
+    if ours() {
+        let began = Instant::now();
+        super::lead::waits(frame);
+        let slept = began.elapsed().as_micros() as u64;
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(slept, Relaxed);
+        COUNTS[2].fetch_max(slept, Relaxed);
+    } else if SLEEPS.on() || matches!(api, Api::Streamline) {
         let began = Instant::now();
         let done = api.sleep(frame);
         let slept = began.elapsed().as_micros() as u64;
@@ -429,6 +468,7 @@ fn tick_begins() {
     }
     TICK.store(frame, Relaxed);
     SIMULATED.store(frame, Relaxed);
+    super::lead::begins(frame);
     mark(api, frame, Kind::SimulationStart);
 }
 
@@ -462,6 +502,7 @@ pub(super) fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && TURNED.swap(frame, Relaxed) != frame {
         simulated(frame);
+        super::lead::built(frame);
         BUILT.store(frame, Relaxed);
     }
 }
@@ -481,6 +522,7 @@ pub(super) fn submitted() -> u64 {
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
+    super::lead::whole(frame);
     frame
 }
 
@@ -648,6 +690,7 @@ extern "system" fn posting(token: u64) -> u64 {
     super::upscaler::frame_begins();
     let built = BUILT.swap(0, Relaxed);
     if token == 0 && ACTIVE.load(Relaxed) {
+        super::lead::drawn(built);
         submitting().post(built);
     }
     original(token)

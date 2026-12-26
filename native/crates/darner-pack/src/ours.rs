@@ -194,7 +194,14 @@ impl Ours {
                 other => return Err(format!("a register's kind: {other}")),
             };
             if !there {
-                return Err(format!("our code was written for `{}`, which the translation does not have so", line.join(" ")));
+                // (All of them, so that one refusal says the whole list.)
+                let has: Vec<String> = (host.user_data.iter().map(|u| format!("user {} {:?} {}", u.index, u.root, u.slot)))
+                    .chain(host.rooted.iter().enumerate().map(|(i, r)| format!("constants {} {} {}", i + usize::from(ROOTED_CBV), r.0, r.1)))
+                    .chain(host.tables.raw.iter().map(|r| format!("raw {} {} {} (read to {})", r.0, r.1, r.2, r.3)))
+                    .chain(host.tables.views.iter().map(|v| format!("view {} {} {} {}", v.0, v.1, v.2, v.3)))
+                    .chain(host.tables.unordered.iter().map(|v| format!("unordered {} {} {} {}", v.0, v.1, v.2, v.3)))
+                    .collect();
+                return Err(format!("our code was written for `{}`, which the translation does not have so (it has {has:?})", line.join(" ")));
             }
         }
         // (The validator does not know the root signature: only the card would refuse this, in the game.)

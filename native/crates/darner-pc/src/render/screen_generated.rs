@@ -17,6 +17,36 @@ use super::stage::Frame;
 use super::streams::Between;
 use super::*;
 
+/// Where a camera `shows` what lies 15 m (`POLKA_PINS_AHEAD`) ahead of the camera `drawn`, the one the interface was drawn for, against the middle: in parts of the picture,
+/// to the right and down. Nought if that makes no sense, and never more than a tenth.
+fn seen_at(drawn: &View, shows: &View) -> [f64; 2] {
+    // (What carries a marker is near: a car or a bike to get on, a door. Farther off the camera's own steps count for less.)
+    static AHEAD_M: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let ahead = *AHEAD_M.get_or_init(|| std::env::var("POLKA_PINS_AHEAD").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.5).unwrap_or(15.0));
+    let [_, _, forward, at] = drawn.axes();
+    let p: [f64; 3] = std::array::from_fn(|i| f64::from(at[i]) + ahead * f64::from(forward[i]));
+    let through = |m: &[[f64; 4]; 4], v: [f64; 4]| -> [f64; 4] { std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r][c]).sum()) };
+    let clip = through(&shows.to_clip, through(&shows.from_world, [p[0], p[1], p[2], 1.0]));
+    let part = |v: f64| if v.is_finite() { v.clamp(-0.1, 0.1) } else { 0.0 };
+    if clip[3].abs() < 1e-6 { [0.0; 2] } else { [part(0.5 * clip[0] / clip[3]), part(-0.5 * clip[1] / clip[3])] }
+}
+
+/// What the interface pins to things of the world (a marker over a car) goes along with the world in generated pictures and under Frame Warp.
+/// `POLKA_PINS_FOLLOW=0`: it stays where the engine drew it, as before.
+fn pins_follow() -> bool {
+    pins_by() != 0.0
+}
+
+/// `POLKA_PINS_FOLLOW=<number>`: how much of the way they go (1 without it; 0 or off: none).
+fn pins_by() -> f32 {
+    static BY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BY.get_or_init(|| match std::env::var("POLKA_PINS_FOLLOW").ok().as_deref().map(str::trim) {
+        None | Some("") => 1.0,
+        Some("off") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(-4.0, 4.0)),
+    })
+}
+
 /// Failures one after the other until it rests.
 const ENOUGH: u32 = 8;
 /// Sets of pictures that are used in turn. One is on the screen while the next is made, and the one behind that is recorded by then.
@@ -44,6 +74,8 @@ pub(super) struct Generated {
     earlier: Option<View>,
     last: Option<Instant>,
     made: u64,
+    /// [`Frame::pinned`] of the frame that is being made.
+    pinned: (Vec<[f32; 2]>, [f32; 2]),
 }
 
 /// The queue beside the engine's, and what goes on it.
@@ -296,6 +328,7 @@ impl State {
         if inputs.is_some() {
             mark(clock::BETWEEN, "frame generation");
         }
+        self.generated.pinned = Default::default();
         let (mut sent, mut between) = (None, None);
         let made = match inputs {
             Some((inputs, view)) if streams => {
@@ -337,6 +370,7 @@ impl State {
         }
         let told = sent.unwrap_or_else(reflex::submitted);
         // (Streamline sees to that itself.)
+        reflex::generates(made.is_some() && each > 0);
         let presented = made.is_some() && each > 0 && reflex::handed_over(told);
         let frame = Frame {
             number,
@@ -352,6 +386,7 @@ impl State {
             reflex: told,
             presented,
             between,
+            pinned: std::mem::take(&mut self.generated.pinned),
         };
         Ok((frame, made.map(|made| (made, each + 1))))
     }
@@ -469,7 +504,22 @@ impl State {
             return 0;
         }
         g.failures = 0;
-        g.earlier = Some(field.map_or(view, |told| told.view));
+        let shown = field.map_or(view, |told| told.view);
+        g.earlier = Some(shown);
+        if !reset && pins_follow() {
+            let (before, now) = (seen_at(&view, earlier.as_ref().unwrap_or(&view)), seen_at(&view, &shown));
+            let parts = f64::from(each + 1);
+            let between = (1..=each).map(|i| {
+                let t = f64::from(i) / parts;
+                [0, 1].map(|c| (before[c] + (now[c] - before[c]) * t) as f32)
+            });
+            let by = pins_by();
+            g.pinned = (between.map(|p| p.map(|v| v * by)).collect(), now.map(|v| v as f32 * by));
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if (before[0].abs() > 0.004 || now[0].abs() > 0.002) && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                tracing::info!("interface: what is pinned to the world goes along: the frame before had it at {before:?}, this one at {now:?} of the picture, {each} pictures between, times {by}");
+            }
+        }
         if reset {
             // (Between this and what was before there is nothing to be made: the engine's own is shown.)
             return 0;

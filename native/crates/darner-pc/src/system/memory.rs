@@ -59,6 +59,7 @@ fn asked_again(later: &[u64], mut ask: impl FnMut() -> usize) -> usize {
         if at != 0 || !refused() {
             break;
         }
+        crate::render::promise::refused();
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("memory: Windows has none to promise for the moment; it is asked again");
