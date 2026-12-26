@@ -14,13 +14,17 @@
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
+//!
+//! A list that has no timestamp left gives the rest of its time to the last kind that got one. Both reports end with those kinds: how much work came behind
+//! them without a mark, and how much time they have because of it.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::given::Given;
 use super::recorder::Open;
 use super::switched;
 use crate::d3d::err;
@@ -74,6 +78,8 @@ pub(crate) struct Clock {
     names: Mutex<HashMap<u64, String>>,
     /// The list of [`super::screen`] that is on its way: its fence, the value it signals, its marks.
     screen: Mutex<Option<(ID3D12Fence, u64, Vec<u64>, usize)>>,
+    /// Of each list since its first mark: how often work was of the kind before it, and how often there was no mark left for it.
+    unmarked: Vec<[AtomicU32; 2]>,
 }
 
 /// One draw, as far as the report tells of it.
@@ -123,13 +129,16 @@ impl Drawn {
     }
 }
 
-/// The draws of a list by the kinds of their work.
+/// The draws of a list by the kinds of their work, and what else it gives the card to do.
 #[derive(Default)]
-pub(crate) struct Passes(HashMap<u64, Drawn>);
+pub(crate) struct Passes {
+    kinds: HashMap<u64, Drawn>,
+    pub(super) given: Given,
+}
 
 impl Passes {
     pub(crate) fn add(&mut self, kind: u64, draw: Draw) {
-        let d = self.0.entry(kind).or_default();
+        let d = self.kinds.entry(kind).or_default();
         d.draws += 1;
         d.masked += u64::from(draw.masked);
         d.meshes += u64::from(draw.mesh);
@@ -147,14 +156,54 @@ struct Sums {
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// The draws of those that draw.
     drawn: HashMap<u64, Drawn>,
+    given: Given,
     /// Lists beyond [`Clock::lists`].
     without: u64,
+    /// Work that needed no mark: it was of the kind before it.
+    equal: u64,
+    /// Lists that ran out of marks, by queue and the last kind that got one.
+    beyond: HashMap<(usize, u64), Beyond>,
     /// Of the frame that is looked at: where each list begins and ends, by queue.
     spans: [Vec<(u64, u64)>; 2],
     /// Of several of those: ticks the queues worked, and from the first list's beginning to the last one's end.
     worked: [[u64; 2]; 2],
     /// Of the first of those: each stretch of work.
     order: Vec<Stretch>,
+}
+
+/// What came behind the last mark of lists that ran out of them.
+#[derive(Default)]
+struct Beyond {
+    lists: u64,
+    /// Calls for a mark that got none.
+    works: u64,
+    /// From the last mark to the list's end.
+    ticks: u64,
+}
+
+impl Sums {
+    /// For the end of a report, per frame.
+    fn says_unmarked(&self, names: &HashMap<u64, String>, ms: impl Fn(u64) -> f64) -> String {
+        let frames = self.frames.max(1) as f64;
+        let mut text = format!("; {:.0} times work was of the kind before it; lists that ran out of marks:", self.equal as f64 / frames);
+        if self.beyond.is_empty() {
+            text.push_str(" none");
+        }
+        let mut beyond: Vec<_> = self.beyond.iter().collect();
+        beyond.sort_by_key(|(_, b)| std::cmp::Reverse(b.ticks));
+        for (n, (&(queue, kind), b)) in beyond.into_iter().enumerate() {
+            text.push_str(&format!(
+                "{} {} on the {} queue, {:.0} works a frame without a mark behind {}, which has {:.2} ms with them",
+                if n == 0 { "" } else { "," },
+                b.lists,
+                ["graphics", "compute"][queue],
+                b.works as f64 / frames,
+                names.get(&kind).map_or("?", |n| n.as_str()),
+                ms(b.ticks),
+            ));
+        }
+        text
+    }
 }
 
 /// Work of one kind in one list, by the card's clock.
@@ -198,7 +247,18 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, lists, some, sums: Mutex::default(), names: Mutex::default(), screen: Mutex::default() })
+            Ok(Clock {
+                heap,
+                answers,
+                seen: seen as usize,
+                rate,
+                lists,
+                some,
+                sums: Mutex::default(),
+                names: Mutex::default(),
+                screen: Mutex::default(),
+                unmarked: (0..lists).map(|_| Default::default()).collect(),
+            })
         }
     }
 
@@ -210,7 +270,17 @@ impl Clock {
     }
 
     fn marks(&self, list: &ID3D12GraphicsCommandList7, number: usize, marks: &mut Vec<u64>, kind: u64, name: impl FnOnce() -> String) {
-        if marks.len() >= MARKS - 1 || marks.last() == Some(&kind) {
+        let [equal, beyond] = &self.unmarked[number];
+        if marks.is_empty() {
+            // (What a list before it left that never ran.)
+            equal.store(0, Relaxed);
+            beyond.store(0, Relaxed);
+        }
+        let same = marks.last() == Some(&kind);
+        if marks.len() >= MARKS - 1 || same {
+            // (Behind work without a mark, the same kind as the last mark's is not the kind before it.)
+            let of = if same && beyond.load(Relaxed) == 0 { equal } else { beyond };
+            of.fetch_add(1, Relaxed);
             return;
         }
         // SAFETY: a list that is open; a place of its own in the heap.
@@ -222,12 +292,12 @@ impl Clock {
     /// The list is closed next.
     pub(crate) fn close(&self, open: &mut Open) {
         self.closes(&open.list, open.number, &open.marks);
-        if !open.drawn.0.is_empty() {
-            let mut s = lock(&self.sums);
-            for (kind, drawn) in std::mem::take(&mut open.drawn).0 {
-                s.drawn.entry(kind).or_default().join(drawn);
-            }
+        let Passes { kinds, given } = std::mem::take(&mut open.drawn);
+        let mut s = lock(&self.sums);
+        for (kind, drawn) in kinds {
+            s.drawn.entry(kind).or_default().join(drawn);
         }
+        s.given.join(given);
     }
 
     fn closes(&self, list: &ID3D12GraphicsCommandList7, number: usize, marks: &[u64]) {
@@ -256,6 +326,15 @@ impl Clock {
             let k = s.kinds.entry((queue, kind)).or_default();
             k.0 += at[i + 1].saturating_sub(at[i]);
             k.1 += 1;
+        }
+        let [equal, beyond] = self.unmarked[number].each_ref().map(|n| u64::from(n.swap(0, Relaxed)));
+        s.equal += equal;
+        if beyond > 0 {
+            let last = marks.len() - 1;
+            let b = s.beyond.entry((queue, marks[last])).or_default();
+            b.lists += 1;
+            b.works += beyond;
+            b.ticks += at[last + 1].saturating_sub(at[last]);
         }
         let (from, to) = (at[0], at[marks.len()]);
         if self.some && s.frames == 0 {
@@ -332,6 +411,13 @@ impl Clock {
         }
     }
 
+    /// What the card was given to do since the last report, which has to come behind this: it begins the count of frames anew.
+    pub(crate) fn given(&self) -> String {
+        let mut s = lock(&self.sums);
+        let given = std::mem::take(&mut s.given);
+        given.says(s.frames, &lock(&self.names))
+    }
+
     /// What several of them went to, per frame.
     fn few(&self) -> String {
         let s = std::mem::take(&mut *lock(&self.sums));
@@ -368,6 +454,7 @@ impl Clock {
             text.extend(s.drawn.get(&kind).map(|d| d.says(frames)));
         }
         text.push_str(&rest);
+        text.push_str(&s.says_unmarked(&names, ms));
         text
     }
 
@@ -398,6 +485,7 @@ impl Clock {
             }
             text.push(';');
         }
+        text.push_str(s.says_unmarked(&names, ms).trim_start_matches(';'));
         text
     }
 }
@@ -507,7 +595,9 @@ pub(crate) fn frame_ends(world: bool) {
             *frames += 1;
             if *frames >= if trial { ON_TRIAL } else { TOGETHER } {
                 *frames = 0;
+                let given = clock.given();
                 tracing::info!("PC renderer: {}", clock.few());
+                tracing::info!("PC renderer: {given}");
             }
         }
         Look::Lands(left, _) => *left -= 1,
@@ -587,6 +677,59 @@ mod tests {
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
+    /// A list with more kinds of work than marks: the report says what came behind the last one, how much, and how long that took. The next list of the
+    /// same number begins anew.
+    #[test]
+    fn a_list_that_runs_out_of_marks_is_told_of() {
+        let Some(gpu) = Gpu::get() else { return };
+        let clock = Clock::new(&gpu.device, false).expect("a clock");
+        let bytes = 32 << 20;
+        let made = || super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
+        let (from, to) = (made(), made());
+        let list_of = |kinds: &[u64]| {
+            let mut marks = Vec::new();
+            gpu.run(|list| {
+                let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), drawn: Default::default() };
+                for &kind in kinds {
+                    clock.mark(&mut open, kind, || format!("work {kind}"));
+                }
+                // SAFETY: buffers of this size; nobody else uses them. (Behind the last mark, so its time is that kind's.)
+                unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
+                clock.close(&mut open);
+                marks = open.marks;
+            });
+            marks
+        };
+        let most = MARKS as u64 - 1;
+        // Each kind twice in a row, and 40 kinds too many. The last one that got a mark comes again behind those: that is work without one too.
+        let mut kinds: Vec<u64> = (1000..1000 + most + 40).flat_map(|kind| [kind, kind]).collect();
+        kinds.push(1000 + most - 1);
+        let marks = list_of(&kinds);
+        assert_eq!((marks.len() as u64, marks.last()), (most, Some(&(1000 + most - 1))));
+        clock.landed(0, 5, &marks);
+        clock.frame();
+        {
+            let s = lock(&clock.sums);
+            let b = &s.beyond[&(0, 1000 + most - 1)];
+            assert_eq!((s.equal, s.beyond.len(), b.lists, b.works), (most, 1, 1, 81));
+            assert_eq!(b.ticks, s.kinds[&(0, 1000 + most - 1)].0);
+            assert!(b.ticks > 0);
+        }
+        let line = clock.line();
+        assert!(line.contains(&format!("{most} times work was of the kind before it")), "{line}");
+        assert!(line.contains(&format!("1 on the graphics queue, 81 works a frame without a mark behind work {}", 1000 + most - 1)), "{line}");
+
+        // One that is full to the last mark has lost nothing. What a list left that never ran does not count for the next.
+        list_of(&kinds);
+        let marks = list_of(&(1000..1000 + most).collect::<Vec<_>>());
+        clock.landed(0, 5, &marks);
+        clock.frame();
+        let line = clock.line();
+        assert!(line.contains(" 0 times work was of the kind before it; lists that ran out of marks: none"), "{line}");
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
     /// begins anew.
     #[test]
@@ -607,6 +750,7 @@ mod tests {
                 clock.mark(&mut open, 12, || "a small one".into());
                 // SAFETY: as above.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, 256) };
+                open.drawn.given.dispatch(11, super::super::given::Went::NoArguments, false);
                 clock.close(&mut open);
                 marks = open.marks;
             });
@@ -622,6 +766,9 @@ mod tests {
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);
         }
+        let given = clock.given();
+        assert!(given.contains("1.0 without arguments (1.0 a large copy)"), "{given}");
+        assert!(!clock.given().contains("without arguments"));
         let line = clock.line();
         assert!(line.contains("over 2 frames") && line.contains("a large copy") && line.contains("a small one"), "{line}");
         assert!(clock.line().contains("over 0 frames") && lock(&clock.sums).kinds.is_empty());

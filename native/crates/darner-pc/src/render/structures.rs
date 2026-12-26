@@ -273,6 +273,7 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let how = given::Made::of(job.again, before.map(|b| (b.sum == sum, b.flags & ALLOW_UPDATE != 0)));
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
         if !again && sizes[0] > room {
@@ -389,6 +390,7 @@ impl Recorder {
             c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
             c.triangles.fetch_add(triangles.into(), Relaxed);
         }
+        self.give(|g| g.made(how, top, if top { job.of.count } else { triangles }.into()));
         Ok(())
     }
 

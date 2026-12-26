@@ -1026,7 +1026,9 @@ impl State {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running().filter(|_| clock::wanted() > 0) {
+            let given = clock.given();
             tracing::info!("PC renderer: {}", clock.line());
+            tracing::info!("PC renderer: {given}");
         }
         crate::engine::order::stretch_ends();
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {

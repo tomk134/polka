@@ -224,6 +224,41 @@ impl Side {
             Side::Rows(..) => None,
         }
     }
+    /// Width, height and depth of a level.
+    fn size(&self, level: u32) -> Option<[u64; 3]> {
+        let (width, height, depth) = match self {
+            Side::Ours(t) => (t.title.width, t.title.height, if t.title.volume() { t.title.depth } else { 1 }),
+            Side::File(t, _) => {
+                // SAFETY: a plain query of a live texture.
+                let d = unsafe { t.resource().GetDesc() };
+                (d.Width, d.Height, if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { d.DepthOrArraySize.into() } else { 1 })
+            }
+            Side::Rows(..) => return None,
+        };
+        Some([width, height.into(), depth.into()].map(|n| (n >> level).max(1)))
+    }
+    /// Bytes of a level's plane, all of it or a box of this size (0: nobody knows).
+    fn bytes(&self, level: u32, plane: u32, size: Option<[u64; 3]>) -> u64 {
+        let (Some([width, height, depth]), Some(texel)) = (size.or_else(|| self.size(level)), self.texel(plane)) else { return 0 };
+        let block = match self {
+            Side::Ours(t) => compressed(t.format),
+            // SAFETY: as above.
+            Side::File(t, _) => compressed(unsafe { t.resource().GetDesc() }.Format.0 as u32),
+            Side::Rows(..) => false,
+        };
+        let block = if block { 4 } else { 1 };
+        let samples = if let Side::Ours(t) = self { t.title.samples } else { 1 };
+        width.div_ceil(block) * height.div_ceil(block) * depth * u64::from(texel) * u64::from(samples)
+    }
+    /// Bytes of these levels, slices and planes, whole.
+    fn bytes_of(&self, [mips, slices, planes]: [[u32; 2]; 3]) -> u64 {
+        let all = |[first, count]: [u32; 2]| first..first + count;
+        all(planes).map(|plane| all(mips).map(|level| self.bytes(level, plane, None)).sum::<u64>()).sum::<u64>() * u64::from(slices[1])
+    }
+    /// What a report calls it ([`Given::moved`]).
+    fn id(&self) -> u32 {
+        if let Side::Ours(t) = self { t.id } else { 0 }
+    }
     /// Bytes of a texel or block of a plane.
     fn texel(&self, plane: u32) -> Option<u32> {
         let format = match self {
@@ -302,15 +337,23 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
+            let counted = self.counts_given();
+            let mut cleared: Vec<(Side, [[u32; 2]; 3])> = Vec::new();
+            let of = |range: Range| [range.mips, range.slices, range.planes];
             for view in targets {
                 match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
+                    Ok((tex, t)) => {
+                        list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None);
+                        if counted {
+                            cleared.extend(t.bound.iter().map(|b| (Side::Ours(tex.clone()), of(b.0))));
+                        }
+                    }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
             if depth || stencil {
                 match self.targets.get(&r.textures, of_depth, true) {
-                    Ok((_, t)) => {
+                    Ok((tex, t)) => {
                         // What a view only tests against is not cleared through it.
                         let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
                         let mut what = D3D12_CLEAR_FLAGS(0);
@@ -322,12 +365,19 @@ impl Recorder {
                         if what.0 != 0 {
                             let at = value(of_depth);
                             list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
+                            if counted {
+                                let planes = t.bound.iter().zip([D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL]).filter(|(_, flag)| what.0 & flag.0 != 0);
+                                cleared.extend(planes.map(|(b, _)| (Side::Ours(tex.clone()), of(b.0))));
+                            }
                         }
                     }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
             self.worked = true;
+            for (side, part) in cleared {
+                self.give(|g| g.moved(Moved::Cleared, side.id(), side.bytes_of(part)));
+            }
             r.counts.clears.fetch_add(1, Relaxed);
             let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
             self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
@@ -388,6 +438,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         r.space.card_writes(to, len);
         self.reach("a copy", from, len);
+        let all = len;
         let list = self.list();
         self.tracker.emit(&list);
         while len != 0 {
@@ -399,6 +450,7 @@ impl Recorder {
             self.worked = true;
             (to, from, len) = (to + run, from + run, len - run);
         }
+        self.give(|g| g.moved(Moved::Copied, 0, all));
         // (What reads them waits for the copy.)
         self.tracker.memory();
         Ok(())
@@ -447,17 +499,20 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.put_in_place(&list, t);
+            let bytes = self.put_in_place(&list, t);
+            if bytes != 0 {
+                self.give(|g| g.moved(Moved::ForProcessor, 0, bytes));
+            }
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
         self.worked = true;
     }
 
-    /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
+    /// One of those, in a list that has it at home. How many bytes went.
+    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) -> u64 {
         // (One given up since it was written: nobody reads it there.)
-        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return 0 };
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
@@ -465,11 +520,13 @@ impl Recorder {
         if shown == Ok(false) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
-            return;
+            return 0;
         }
         if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+            return 0;
         }
+        p.rows.bytes
     }
 
     /// A level of a slice of a texture of ours for an item of the engine's, which its processor reads from: rows at its pitch.
@@ -503,6 +560,9 @@ impl Recorder {
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
         let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
         self.leave(&sides);
+        if done.is_ok() {
+            self.give(|g| g.moved(Moved::ForProcessor, 0, bytes));
+        }
         self.worked = true;
         done
     }
@@ -567,6 +627,7 @@ impl Recorder {
             let (mut address, mut len) = (address + get::<u64>(to + end::FROM), get::<u64>(from + end::FROM));
             let r = self.shared();
             let (m, mut at) = r.uploads.take(len, 16)?;
+            let all = len;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             r.space.card_writes(address, len);
@@ -579,6 +640,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
+            self.give(|g| g.moved(Moved::FromProcessor, 0, all));
             self.tracker.memory();
             Ok(())
         }
@@ -600,6 +662,7 @@ impl Recorder {
                 return Ok(());
             }
             let pitch = row.next_multiple_of(256);
+            let bytes = row * u64::from(rows) * u64::from(layers);
             let r = self.shared();
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
             let source = get::<usize>(from + end::OBJECT);
@@ -624,6 +687,7 @@ impl Recorder {
             list.CopyTextureRegion(&to_spot.api(), left, top, front, &from_spot.api(), None);
             self.wrote(&to_side);
             self.leave(&[(&to_side, part)]);
+            self.give(|g| g.moved(Moved::FromProcessor, to_side.id(), bytes));
             Ok(())
         }
     }
@@ -647,6 +711,7 @@ impl Recorder {
                 self.visit(&sides).CopyResource(&a.resource, &b.resource);
                 self.wrote(&to_side);
                 self.leave(&sides);
+                self.give(|g| g.moved(Moved::Copied, to_side.id(), to_side.bytes_of(sides[0].1)));
                 return Ok(());
             }
             let [x, y] = get::<[u32; 2]>(to + end::BOX);
@@ -700,6 +765,14 @@ impl Recorder {
             }
             self.wrote(&to_side);
             self.leave(&sides);
+            if self.counts_given() {
+                // (One of the two may be rows: then the other one says how large a level is.)
+                let (side, [mips, slices, planes]) = if matches!(from_side, Side::Rows(..)) { (&to_side, into) } else { (&from_side, of) };
+                let size = cut.map(|c| [c.right - c.left, c.bottom - c.top, c.back - c.front].map(u64::from));
+                let of_plane = |plane| (mips[0]..mips[0] + mips[1]).map(|level| side.bytes(level, plane, size)).sum::<u64>();
+                let bytes = (planes[0]..planes[0] + planes[1]).map(of_plane).sum::<u64>() * u64::from(slices[1]);
+                self.give(|g| g.moved(Moved::Copied, to_side.id(), bytes));
+            }
             Ok(())
         }
     }
@@ -719,6 +792,7 @@ impl Recorder {
         unsafe { list.CopyResource(&new.resource, file) };
         self.wrote(&side);
         self.leave(&sides);
+        self.give(|g| g.moved(Moved::Copied, side.id(), side.bytes_of(sides[0].1)));
     }
 
     /// What an engine's texture is for a copy.

@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
+use super::given::{self, Given, Moved, Went};
 use super::kept::Kept;
 use super::clock;
 use super::crash;
@@ -765,6 +766,22 @@ impl Recorder {
         }
     }
 
+    /// Whether what this list gives the card is counted ([`given`]). (In tests always: there the lists' keeper looks at it.)
+    #[inline]
+    pub(super) fn counts_given(&self) -> bool {
+        self.open.is_some() && (cfg!(test) || clock::running().is_some())
+    }
+
+    /// Counts something the open list gives the card to do, if that is wanted now.
+    #[inline]
+    pub(super) fn give(&mut self, f: impl FnOnce(&mut Given)) {
+        if self.counts_given()
+            && let Some(open) = &mut self.open
+        {
+            f(&mut open.drawn.given);
+        }
+    }
+
     /// Says of what comes next what it is, for when the card stops at it ([`crash`]).
     #[inline]
     pub(super) fn crumb(&mut self, name: impl Fn() -> String) {
@@ -896,7 +913,12 @@ impl Recorder {
             self.tracker.emit(&open.list);
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
-                read.iter().for_each(|t| self.put_in_place(&open.list, t));
+                for t in &read {
+                    let bytes = self.put_in_place(&open.list, t);
+                    if bytes != 0 && clock::running().is_some() {
+                        open.drawn.given.moved(Moved::ForProcessor, 0, bytes);
+                    }
+                }
             } else {
                 r.textures.wrote(read);
             }
@@ -1247,6 +1269,7 @@ impl Recorder {
             let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
             let Some(made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
+                self.give(|g| g.dispatch(object as u64, Went::NoPipeline, false));
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
@@ -1257,6 +1280,7 @@ impl Recorder {
             }
             if !self.arguments(&list, pipe, made, 0) {
                 r.counts.left_out.fetch_add(1, Relaxed);
+                self.give(|g| g.dispatch(object as u64, Went::NoArguments, false));
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
@@ -1269,9 +1293,11 @@ impl Recorder {
                 self.reflect_nothing(&list, pipe);
                 self.worked = true;
                 r.counts.left_out.fetch_add(1, Relaxed);
+                self.give(|g| g.dispatch(object as u64, Went::NoRays, false));
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
             }
+            let mut ours = false;
             if rr::on()
                 && let Some(hash) = self.program.as_ref().and_then(|(_, p)| p.hashes()[0])
             {
@@ -1280,9 +1306,11 @@ impl Recorder {
                     Some(raw::Instead::Program(state)) => {
                         list.SetPipelineState(&state);
                         self.state = 0;
+                        ours = true;
                     }
                     Some(raw::Instead::Nothing) => {
                         self.worked = true;
+                        self.give(|g| g.dispatch(object as u64, Went::Steadied, false));
                         self.write_down(pipe, "LEFT OUT (Ray Reconstruction steadies it)", None, None, None);
                         return;
                     }
@@ -1296,10 +1324,12 @@ impl Recorder {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
                     if !self.indirect(&list, 2, address) {
+                        self.give(|g| g.dispatch(object as u64, Went::Nowhere, false));
                         return;
                     }
                 }
             }
+            self.give(|g| g.dispatch(object as u64, if indirect.is_some() { Went::Indirect } else { Went::Plain }, ours));
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));

@@ -281,6 +281,33 @@ fn rays_hit_what_the_engine_described() {
     s.d.quiet();
 }
 
+/// Why a structure was built that the engine only wanted brought up to date.
+#[test]
+fn an_update_that_cannot_be_is_told_of() {
+    let Some(mut s) = Scene::new() else { return };
+    let plain = HIGH + 0x100;
+    let corners: Vec<u32> = [corners(0.0, 5.0), corners(2.0, 6.0)].concat().iter().flatten().map(|f| f.to_bits()).collect();
+    s.d.write(plain, &corners);
+    let (one, two) = (s.geometry([0, 6], [0, 3], 0, 0, plain, 12), s.geometry([0, 6], [0, 6], 0, 0, plain, 12));
+    let (a, at) = s.record(ALLOW_UPDATE | 4, &[two], 0);
+    let (smaller, _) = s.record(ALLOW_UPDATE | 4, &[one], 0);
+    let (fixed, fixed_at) = s.record(4, &[one], 0);
+    // SAFETY: records of the test's.
+    unsafe {
+        s.d.rec.build(&[a], &[at], &[1]);
+        s.d.rec.build(&[a], &[at], &[1]);
+        s.d.rec.build(&[smaller], &[at], &[1]);
+        s.d.rec.build(&[smaller], &[at], &[0]);
+        s.d.rec.build(&[fixed], &[fixed_at], &[0]);
+        s.d.rec.build(&[fixed], &[fixed_at], &[1]);
+    }
+    s.d.rec.end();
+    // New, over others, brought up to date; nothing there, another shape, not allowed.
+    assert_eq!(s.d.ran.lock().unwrap().given.makes(false), [(1, 1), (1, 1), (1, 2), (1, 2), (1, 1), (1, 1)]);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 /// The card may never come back from memory where nothing is built yet. So one of instances is not built with one the card has yet to build, though the
 /// processor has recorded that already: it is left out until then. (What stands in its memory is another one, which has gone.)
 #[test]
