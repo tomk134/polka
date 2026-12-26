@@ -373,6 +373,10 @@ const READS: &str = "
         o.Store(60, raw_alone.Load((w[1].x >> 2 * (15 - 3) & 3) * 4 + 4));
         o.Store(64, raw_among.Load((w[1].x >> 2 * (15 - 5) & 3) * 4 + 4));
         o.Store(68, asuint(third[1].x));
+#ifdef NINTH
+        // (An entry nothing else names.)
+        o.Store(72, raw(entry(w[0].y, 8), 4));
+#endif
     }";
 
 /// Persistent views of the tests: bytes with their shift, numbers, constants.
@@ -395,7 +399,7 @@ fn persistent(d: &Desk) {
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {
-        let Some(code) = compiled("cs_6_6", &format!("#define raw {raw}\n{FINDS}{READS}")) else { return };
+        let Some(code) = compiled("cs_6_6", &format!("#define NINTH\n#define raw {raw}\n{FINDS}{READS}")) else { return };
         if !reads(raw, flags, code) {
             return;
         }
@@ -434,7 +438,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     d.write(HIGH + 0x1000, &[200, 201]);
     d.write(HIGH + 0x1100, &[220, 221, 222]);
     // The first table is put together for the draw, the second is a run of persistent records from number 20 on.
-    let a = d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
+    let a = d.layout(9, &[(3, 1), (4, 3), (5, 2), (6, 7), (8, 8)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
     let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
     let program = d.m.take(0x130);
     [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
@@ -462,7 +466,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     // (Nothing is bound to the slot of entry 6, and the engine has no null for it here: zero.)
-    let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits()];
+    let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits(), 0];
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.ran.lock().unwrap().tokens.len(), d.count(|c| &c.lists), d.count(|c| &c.dispatches)), (1, 1, 1));
 
@@ -577,6 +581,31 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     (want[1], want[8], want[3]) = (0, 0, 0);
     assert_eq!(d.results(want.len()), want);
+    // Views made for one draw, which no short address stands for: each is decoded once, for the word and for the slot.
+    d.write(HIGH + 0x800, &[900, 901, 902, 903]);
+    let numbers = [2, 1, 0x1688, 0, 0, 0, 8, 0, 0];
+    let bytes = [39, 1, 0x1688, 0, 1, 0, 3, 0, 1];
+    d.write(HIGH + 0x600, &floats([0.0, 1.5, 0.0, 0.0, 2.25, 0.0, 0.0, 0.0]));
+    d.write(HIGH + 0x700, &floats([0.0, 0.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0]));
+    let shapes = super::super::records::Shapes::new(1);
+    let mut buffer = [0u32; 14];
+    buffer[0] = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+    for (slot, address, view) in [(5, HIGH + 0x600, numbers), (6, HIGH + 0x700, numbers), (8, HIGH + 0x800, bytes)] {
+        let mut desc = [0u32; 16];
+        desc[..9].copy_from_slice(&view);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let record = d.m.of(super::super::records::placed(&shapes, false, &buffer, &desc, 0).expect("room"));
+        d.bind(0, slot, record);
+    }
+    d.raise(engine::table_bits(2));
+    let for_one_draw = |d: &Desk| d.r.views.line().split(" for one draw").next().and_then(|s| s.rsplit(' ').next()?.parse::<u64>().ok()).expect("a number");
+    let before = for_one_draw(&d);
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    (want[9], want[10], want[11], want[17]) = (2.25f32.to_bits(), 1.5f32.to_bits(), 3.5f32.to_bits(), 2.25f32.to_bits());
+    want[18] = 902;
+    assert_eq!(d.results(want.len()), want);
+    // (One: entry 6, to which nothing is bound.)
+    assert_eq!(for_one_draw(&d), before + 1, "a view was decoded a second time");
     d.rec.segment();
     d.r.frame();
     d.quiet();

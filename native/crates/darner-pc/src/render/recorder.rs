@@ -2119,9 +2119,23 @@ impl Recorder {
                 return slot;
             }
         }
+        // SAFETY: the caller's.
+        unsafe {
+            let c = self.cell_for_slot(n, i, entry);
+            self.slot_of_cell(n, i, entry, c)
+        }
+    }
+
+    /// [`Self::cell`], for one whose slot may be asked for next ([`Self::slot_of_cell`]): what was decoded to look it up serves for that too.
+    #[inline]
+    unsafe fn cell_for_slot(&mut self, n: usize, i: usize, entry: u32) -> Cell {
         self.last_view = None;
         // SAFETY: the caller's.
-        let c = unsafe { self.cell(n, i, entry) };
+        unsafe { self.cell(n, i, entry) }
+    }
+
+    /// [`Self::slot_of`] for a cell that [`Self::cell_for_slot`] has just given, with no other looked up since.
+    unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
         if c.slot != NONE {
             return c.slot;
         }
@@ -2169,9 +2183,9 @@ impl Recorder {
         }
         // SAFETY: the caller's.
         unsafe {
-            let c = self.cell(n, i, entry);
+            let c = self.cell_for_slot(n, i, entry);
             if c.va == 0 && c.slot == NONE {
-                let slot = self.slot_of(n, i, entry);
+                let slot = self.slot_of_cell(n, i, entry, c);
                 return self.r.views.va(slot);
             }
             c.va
@@ -2293,11 +2307,11 @@ impl Recorder {
             }
             if halves.is_empty() && numbers.is_empty() {
                 for e in 0..count {
-                    let c = self.cell(n, i, e);
+                    let c = self.cell_for_slot(n, i, e);
                     let word = if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_of(n, i, e);
+                        let slot = self.slot_of_cell(n, i, e, c);
                         r.views.word(slot, packed)
                     };
                     words.push(word);
@@ -2312,12 +2326,12 @@ impl Recorder {
                     while hi < halves.len() && halves[hi].1 < e {
                         hi += 1;
                     }
-                    let c = self.cell(n, i, e);
+                    let c = self.cell_for_slot(n, i, e);
                     let half = hi < halves.len() && halves[hi].1 == e;
                     let number = ni < numbers.len() && numbers[ni].1 == e;
                     let word = if half {
                         let twin = self.ring_slots(1);
-                        if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                        if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of_cell(n, i, e, c), packed) }
                     } else if number {
                         let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
@@ -2325,12 +2339,12 @@ impl Recorder {
                             r.views.copied(slot, va, size);
                             slot
                         } else {
-                            r.views.slot_word(self.slot_of(n, i, e), packed)
+                            r.views.slot_word(self.slot_of_cell(n, i, e, c), packed)
                         }
                     } else if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_of(n, i, e);
+                        let slot = self.slot_of_cell(n, i, e, c);
                         r.views.word(slot, packed)
                     };
                     words.push(word);
